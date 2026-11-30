@@ -30,6 +30,44 @@ const INJECTOR = {
 const INJECTED_WORLD_CSP = "script-src 'self' 'unsafe-inline' 'unsafe-eval';"
   + "style-src * 'unsafe-inline' data: blob:";
 
+/**
+ * Runs in the target tab's own isolated world and relays `code` to the page bridge the host
+ * installs. `ExecuteScript` on the host side is not subject to the page's CSP, which is what makes
+ * this the one way left to run a code string without `chrome.userScripts`.
+ *
+ * Serialized by the browser through `toString()`, so it must not refer to anything outside itself.
+ * @param {string} code
+ * @return {Promise<*>}
+ */
+function relayToPage(code) {
+  return new Promise((resolve, reject) => {
+    let bridged = false;
+    const onPong = () => { bridged = true; };
+    window.addEventListener('lb-host-eval-pong', onPong, true);
+    window.dispatchEvent(new CustomEvent('lb-host-eval-ping'));
+    window.removeEventListener('lb-host-eval-pong', onPong, true);
+    if (!bridged) {
+      reject(new Error('The browser host did not install the page bridge'));
+      return;
+    }
+    const token = 'r' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+    const timer = setTimeout(() => stop(null), 5000);
+    const stop = value => {
+      clearTimeout(timer);
+      window.removeEventListener('lb-host-eval-done', onDone, true);
+      resolve(value);
+    };
+    const onDone = evt => {
+      const detail = evt && evt.detail;
+      if (detail && detail.token === token) stop(detail.value === undefined ? null : detail.value);
+    };
+    window.addEventListener('lb-host-eval-done', onDone, true);
+    window.dispatchEvent(new CustomEvent('lb-host-eval', {
+      detail: { token, code },
+    }));
+  });
+}
+
 export const executeScript = !__.MV3
   ? async (tabId, code, runAt, frameId) => (await browser.tabs.executeScript(tabId, {
     code,
@@ -37,12 +75,21 @@ export const executeScript = !__.MV3
     [RUN_AT]: runAt,
   }))[0]
   : async (tabId, code, runAt, frameId) => {
-    if (!userScriptsAPI) throw new Error(i18n('userScriptsPermissionNote'));
-    return (await userScriptsAPI.execute({
-      js: [{ code }],
-      injectImmediately: runAt === 'document_start' || !!runAt,
+    if (userScriptsAPI) {
+      return (await userScriptsAPI.execute({
+        js: [{ code }],
+        injectImmediately: runAt === 'document_start' || !!runAt,
+        target: { tabId, frameIds: frameId == null ? undefined : [frameId] },
+      }))[0].result;
+    }
+    // Without `userScripts` the code cannot be compiled in the isolated world at all, so it goes to
+    // the page realm through the host's bridge instead, and the value it evaluates to comes back.
+    const [injected] = await chrome.scripting.executeScript({
       target: { tabId, frameIds: frameId == null ? undefined : [frameId] },
-    }))[0].result;
+      func: relayToPage,
+      args: [code],
+    });
+    return injected?.result;
   };
 
 /**

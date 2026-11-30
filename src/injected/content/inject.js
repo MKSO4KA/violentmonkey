@@ -292,10 +292,10 @@ function inject(item, iframeCb) {
   const { code } = item;
   const isCodeArray = isObject(code);
   if (hostEvalSupported()) {
-    hostEval(isCodeArray ? code.join('') : code)
+    // The promise matters for `@unwrap`, whose `Run` must not happen before the code is there.
+    return hostEval(isCodeArray ? code.join('') : code)
       .then(error => { if (error) log(ERROR, [item.displayName], error); })
       .then(iframeCb);
-    return;
   }
   const script = makeElem('script', !isCodeArray && code);
   // Firefox ignores sourceURL comment when a syntax error occurs so we'll print the name manually
@@ -389,7 +389,9 @@ async function injectPageList(runAt) {
       tardyQueueCheck([scr]);
       // Exposing window.vmXXX setter just before running the script to avoid interception
       if (!scr.meta.unwrap) bridge.post('Plant', scr.key);
-      inject(scr);
+      // A host-backed page realm answers a task later, so the code is only there afterwards:
+      // `@unwrap` must not tell the page to run a script it has not received yet.
+      await inject(scr);
       scr.code = '';
       if (scr.meta.unwrap) Run(scr.id);
     }

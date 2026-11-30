@@ -155,20 +155,19 @@ function toggleXhrInject(enable) {
   }
 }
 
-function togglePreinject(enable) {
-  isApplied = enable;
-  // Using onSendHeaders because onHeadersReceived in Firefox fires *after* content scripts.
-  // And even in Chrome a site may be so fast that preinject on onHeadersReceived won't be useful.
-  const onOff = `${enable ? 'add' : 'remove'}Listener`;
-  const config = enable ? API_CONFIG : undefined;
-  browser.webRequest.onSendHeaders[onOff](onSendHeaders, config);
-  if (!isApplied /* remove the listener */
-  // Firefox needs the 'nonce' detector for its strict-CSP handling. Chromium needs it too now that
-  // the page realm is the only realm this build can inject into: a script element runs on a strict
-  // CSP page only with the page's own nonce.
-  || (__.MV3 || IS_FIREFOX) && !xhrInject && injectInto !== CONTENT) {
-    API_HEADERS_RECEIVED[onOff](onHeadersReceived, config, config && API_EXTRA);
-  }
+  function togglePreinject(enable) {
+    isApplied = enable;
+    // Using onSendHeaders because onHeadersReceived in Firefox fires *after* content scripts.
+    // And even in Chrome a site may be so fast that preinject on onHeadersReceived won't be useful.
+    const onOff = `${enable ? 'add' : 'remove'}Listener`;
+    const config = enable ? API_CONFIG : undefined;
+    browser.webRequest.onSendHeaders[onOff](onSendHeaders, config);
+    // Only Firefox needs the header listener: its strict-CSP handling answers with a modified
+    // policy. A Chromium build runs page code through the host bridge instead, which no policy
+    // applies to, so there is nothing to read the headers for.
+    if (!isApplied || IS_FIREFOX && !xhrInject && injectInto !== CONTENT) {
+      API_HEADERS_RECEIVED[onOff](onHeadersReceived, config, config && API_EXTRA);
+    }
   tabsOnRemoved[onOff](onTabRemoved);
   browser.tabs.onReplaced[onOff](onTabReplaced);
   if (!enable) {
@@ -201,12 +200,6 @@ function onSendHeaders(info) {
 function onHeadersReceived(info) {
   const key = getKey(info.url, isTopFrame(info));
   const bag = cache.get(key);
-  // Chromium: the page realm is the only realm available in this build, and a strict CSP lets our
-  // script element run only with the page's own nonce, so it is taken from the headers here.
-  if (__.MV3 && bag?.[INJECT]?.[SCRIPTS] && !bag[FORCE_CONTENT]) {
-    const nonce = findCspNonce(info[kResponseHeaders]);
-    if (nonce) bag[INJECT].nonce = nonce;
-  }
   // The INJECT data is normally already in cache if code and values aren't huge
   if (bag && !bag[FORCE_CONTENT] && bag[INJECT]?.[SCRIPTS] && !skippedTabs[info.tabId]) {
     const res = xhrInject && prepareXhrBlob(info, bag);
@@ -214,12 +207,6 @@ function onHeadersReceived(info) {
     return IS_FIREFOX && info.url.startsWith('https:') && detectStrictCsp(info, bag, res)
       || res;
   }
-}
-
-/** The nonce a page allows in its `Content-Security-Policy` scripts, if it has one. */
-function findCspNonce(headers) {
-  const h = headers?.find(findCspHeader);
-  return h?.value.match(NONCE_RE)?.[1];
 }
 
 export function injectContentRealm(toContent, tabId, frameId) {

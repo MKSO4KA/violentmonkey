@@ -1,4 +1,5 @@
 import { getScriptName, getScriptPrettyUrl, getUniqId, leaseBlobUrl } from '@/common';
+import { canInjectContentAPI } from '@/common/browser-scripts-api';
 import {
   __CODE, CACHE_KEYS, HOMEPAGE_URL, kDownloadMode, KNOWN_INJECT_INTO, kOrigTag, kTag, META_STR,
   METABLOCK_RE, NEWLINE_END_RE, PROMISE, TL_AWAIT, UNWRAP,
@@ -48,8 +49,14 @@ export const normalizeRealm = val => (
 export const normalizeScriptRealm = (custom, meta) => (
   normalizeRealm(custom[INJECT_INTO] || meta[INJECT_INTO])
 );
+/**
+ * A content realm can only compile a code string where `chrome.userScripts` exists, so without it
+ * a script that asked for one runs in the page realm instead: it loses the isolation, but running
+ * beats not running, and every other part of the injection stays the same. A forced content realm
+ * (an XML document) keeps its own path, where the safety of the document decides.
+ */
 const isContentRealm = (val, force) => (
-  val === CONTENT || val === AUTO && force
+  force ? val !== PAGE : val === CONTENT && canInjectContentAPI
 );
 
 /**
@@ -287,6 +294,8 @@ export function triageRealms(scripts, forceContent, tabId, frameId, bag) {
       code = '';
       toContent.push([scr.id, scr.key.data]);
     } else {
+      // Asked for the content realm, which this build cannot compile: the page realm runs it.
+      if (scr[INJECT_INTO] === CONTENT) scr[INJECT_INTO] = PAGE;
       metaStr[0] = '';
       code = forceContent ? ID_BAD_REALM : scr[__CODE];
       if (!forceContent) wantsPage = true;

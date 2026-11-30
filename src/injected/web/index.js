@@ -157,5 +157,12 @@ function onCodeSet(fn) {
     el::remove();
   }
   bridge.post('Run', item.id);
-  wrapper::fn(gm, logging.error);
+  /* The code is run by the host out of band when `chrome.userScripts` is missing, so an exception
+   * thrown by a userscript would otherwise vanish: nothing around this call catches it and the
+   * host only reports its own failures. */
+  try {
+    wrapper::fn(gm, logging.error);
+  } catch (e) {
+    logging.error(e);
+  }
 }

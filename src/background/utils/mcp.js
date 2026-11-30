@@ -32,6 +32,22 @@ let client = null;
 let status = 'idle';
 let current = null;
 
+/** Where an approved connection is remembered, so a browser restart does not ask again. */
+const S_MCP = 'mcp';
+
+/** Whether this worker already looked for a remembered connection. */
+let restoreTried = false;
+
+async function rememberConnection(record) {
+  try {
+    await chrome.storage.local.set({ [S_MCP]: record });
+  } catch { /* a lost pairing is not worth breaking the connection over */ }
+}
+
+function forgetConnection() {
+  chrome.storage.local.remove(S_MCP).catch(() => {});
+}
+
 /** Whether an agent may read this tab: the server is up and the user granted the tab */
 const isObserving = tabId => status === 'open' && hasGrant(tabId);
 const getObservedTab = src => {
@@ -62,6 +78,7 @@ addOwnCommands({
     client?.close();
     client = current = null;
     status = 'idle';
+    forgetConnection();
     dropGrants();
     clearObserved();
     clearExecution();
@@ -166,6 +183,8 @@ export function openMcpAuthorization(tabId) {
 function connect({ port, token }) {
   client?.close();
   current = { port };
+  // Remembered before the attempt: a bridge that is briefly down should still be retried later.
+  storage.base.setOne(S_MCP, { port, token });
   client = createClient({
     host: HOST,
     port,
@@ -186,6 +205,30 @@ function connect({ port, token }) {
   });
   client.connect();
 }
+
+/**
+ * Connects to the bridge an earlier session approved. The token is remembered on the extension's
+ * own disk, so the browser restarting does not turn into another confirmation prompt.
+ */
+async function restoreSavedConnection() {
+  if (restoreTried) return;
+  restoreTried = true;
+  let saved;
+  try {
+    ({ [S_MCP]: saved } = await chrome.storage.local.get(S_MCP));
+  } catch {
+    return; /* an unreadable record simply means there is nothing to restore */
+  }
+  if (!(saved?.port > 0 && saved.token) || status !== 'idle') return;
+  /* The bridge this browser runs may start after this worker wakes, so a first attempt can fail
+   * for no reason at all: keep trying for a moment before giving up on the remembered pairing. */
+  for (let attempt = 0; attempt < 10 && status !== 'open'; attempt++) {
+    if (attempt) await new Promise(resolve => setTimeout(resolve, 1000));
+    if (status === 'idle' || status === 'closed') connect(saved);
+  }
+}
+
+restoreSavedConnection();
 
 function getAliveScript(id) {
   const script = getScriptById(id);
