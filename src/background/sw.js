@@ -72,3 +72,7 @@ chrome.alarms.onAlarm.addListener(async ({ name }) => {
 addOwnCommands({
   GetInjectorError: () => registerInjector(), // ensuring no parameters are passed
 });
+
+// Nothing else registers the injector on a plain start-up: it normally happens on install, and
+// without it no page gets a content script at all. The call is a cheap check when it is there.
+if (__.MV3) registerInjector();

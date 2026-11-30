@@ -1,4 +1,5 @@
 import * as bridge from './bridge';
+import { hostEvalSupported } from '../host-eval';
 import { GM_API_CTX } from './gm-api';
 import { makeGmApiWrapper } from './gm-api-wrapper';
 import './gm-values';
@@ -81,7 +82,10 @@ bridge.addHandlers({
   async Plant({ data: dataKey, win: winKey }) {
     setOwnProp(window, winKey, onCodeSet, true, 'set');
     /* Cleaning up for a script that didn't compile at all due to a syntax error.
-     * Note that winKey can be intercepted via MutationEvent in this case. */
+     * Note that winKey can be intercepted via MutationEvent in this case.
+     * A host that evaluates page code answers a task later than this call, so the setter has to
+     * outlive the cleanup: the code removes it in `onCodeSet` once it arrives. */
+    if (hostEvalSupported()) return;
     await 0;
     delete toRun[dataKey];
     delete window[winKey];

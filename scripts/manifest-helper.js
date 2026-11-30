@@ -32,6 +32,9 @@ function readManifest() {
       !isProd && 'declarativeNetRequestFeedback',
       'identity',
       'offscreen',
+      // WebView2 never exposes `chrome.userScripts` (it needs a per-extension "Allow User Scripts"
+      // toggle its hosts have no UI for), so the injector is registered through `chrome.scripting`.
+      'scripting',
       'userScripts',
       'webNavigation',
     ].filter(Boolean)),

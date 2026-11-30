@@ -45,7 +45,8 @@ async function init() {
     // In MV2 build `IS_FIREFOX` is compiled to `IS_FIREFOX_MV2`
     IS_FIREFOX_MV2 = parseFloat(info.ua.browserVersion); // eslint-disable-line no-global-assign
   }
-  if (data[EXPOSE] != null && !isXml && injectPageSandbox(data)) {
+  // `injectPageSandbox` answers a boolean, or a promise of one when a host supplies the page realm.
+  if (data[EXPOSE] != null && !isXml && await injectPageSandbox(data)) {
     bridge.addHandlers({ GetScriptVer: true });
     bridge.post('Expose', data[EXPOSE]);
   }
@@ -94,8 +95,8 @@ bridge.addHandlers({
   UpdateValue: REIFY,
 });
 
-init().catch(IS_FIREFOX && logging.error);
-// Firefox can't show exceptions in content scripts
+// A content script's failures used to be swallowed outside Firefox, which hides a broken injection.
+init().catch(logging.error);
 
 async function getRegistration(viaMessaging) {
   if (__.DEBUG) viaMessaging.then(console.info.bind(null, 'GetInjected'));

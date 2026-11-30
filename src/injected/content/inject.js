@@ -1,4 +1,5 @@
 import { bindEvents, CONSOLE_METHODS, fireBridgeEvent, META_STR } from '../util';
+import { hostEval, hostEvalSupported } from '../host-eval';
 import * as bridge from './bridge';
 import { Run } from './cmd-run';
 import { elemByTag, makeElem, nextTask, onElement, sendCmd } from './util';
@@ -12,6 +13,8 @@ export let injectedRealms;
 let contLists, pageLists;
 /** @type {?boolean} */
 let pageInjectable;
+/** @type {?Promise} the host-backed page realm setup, once it was started */
+let pageSandbox;
 let frameEventWnd;
 /** @type {ShadowRoot} */
 let injectedRoot;
@@ -34,6 +37,8 @@ if (!__.MV3) bridge.addHandlers({
 });
 
 export function injectPageSandbox(data) {
+  // The page realm is set up once per document, and both `Expose` and `injectScripts` may ask.
+  if (pageSandbox) return pageSandbox;
   pageInjectable = false;
   const VAULT_WRITER = data[kSessionId] + 'VW';
   const VAULT_WRITER_ACK = VAULT_WRITER + '*';
@@ -42,6 +47,24 @@ export function injectPageSandbox(data) {
   const contentId = safeGetUniqId();
   const webId = safeGetUniqId();
   nonce = data.nonce;
+  if (hostEvalSupported()) {
+    /* The host runs page code out of band, so the handshake answers a task later than this call.
+     * The vault and opener tricks exist to survive a hostile same-origin opener, and only work with
+     * a synchronous injection, so they are skipped: the host supplies the page realm instead. */
+    pageSandbox = new Promise(resolve => {
+      const timer = setTimeout(() => resolve(pageInjectable), 3000);
+      window::on(handshakeId, evt => {
+        handshaker(evt);
+        clearTimeout(timer);
+        resolve(pageInjectable);
+      }, { capture: true, once: true });
+      inject({
+        code: `(${VMInitInjection})(${IS_FIREFOX},'${handshakeId}','${vaultId}')()`
+          + `\n//# sourceURL=${VM_UUID}sandbox/injected-web.js`,
+      });
+    });
+    return pageSandbox;
+  }
   if (IS_FIREFOX) {
     // In FF, content scripts running in a same-origin frame cannot directly call parent's functions
     window::on(VAULT_WRITER, evt => {
@@ -138,8 +161,13 @@ export async function injectScripts(data, info, isXml) {
   bridge.setPathMaps(createNullObj());
   if (isXml || data[FORCE_CONTENT]) {
     pageInjectable = false;
+  } else if (pageSandbox) {
+    // Started earlier for `Expose`: scripts must not be triaged before the page realm answers.
+    await pageSandbox;
   } else if (data[PAGE] && pageInjectable == null) {
-    injectPageSandbox(data);
+    // A host-backed page realm answers a task later, and nothing may be injected before it does.
+    const handshake = injectPageSandbox(data);
+    if (handshake) await handshake;
   }
   const toContent = data[SCRIPTS]
     .filter(scr => triageScript(scr) === CONTENT)
@@ -196,6 +224,8 @@ export async function injectScripts(data, info, isXml) {
 }
 
 function didPageLoseInjectability(toContent, scripts) {
+  // A host-backed page realm runs code regardless of the page's CSP, so it cannot be lost this way.
+  if (hostEvalSupported()) return;
   let res;
   if (!toContent) { // self-invoked
     pageInjectable = false;
@@ -261,6 +291,12 @@ function triageScript(script) {
 function inject(item, iframeCb) {
   const { code } = item;
   const isCodeArray = isObject(code);
+  if (hostEvalSupported()) {
+    hostEval(isCodeArray ? code.join('') : code)
+      .then(error => { if (error) log(ERROR, [item.displayName], error); })
+      .then(iframeCb);
+    return;
+  }
   const script = makeElem('script', !isCodeArray && code);
   // Firefox ignores sourceURL comment when a syntax error occurs so we'll print the name manually
   const onError = IS_FIREFOX && !iframeCb && (e => {
