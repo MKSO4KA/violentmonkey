@@ -2,7 +2,17 @@ import { i18n } from '@/common/util';
 
 export const INJECTED_DATA_ID = '1000';
 export const INJECTED_API_ID = '1001';
-export const extensionDetailsUrl = __.MV3 && `chrome://extensions/?id=${chrome.runtime.id}`;
+/**
+ * Where this browser keeps the page with the extension's own settings.
+ *
+ * A WebView2 host (Edge's engine, `Edg/` in the user agent, or `chrome.webview` in a page) never
+ * loads `chrome://extensions`, so the panel would offer a link that goes nowhere; its own
+ * extensions page is the place a user can look at.
+ */
+export const extensionDetailsUrl = !__.MV3 ? ''
+  : typeof chrome.webview === 'object' || /\bEdg\/\d/.test(navigator.userAgent)
+    ? 'litebrowser://extensions'
+    : `chrome://extensions/?id=${chrome.runtime.id}`;
 
 /**
  * Chrome exposes `chrome.userScripts` only after the user turns on "Allow User Scripts" for this
