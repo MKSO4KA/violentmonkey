@@ -32,7 +32,6 @@ jest.mock('@/background/utils/tabs', () => ({
   getTabUrl: tab => tab.url,
 }));
 jest.mock('@/background/utils/script', () => ({}));
-jest.mock('@/background/utils/storage', () => ({}));
 jest.mock('@/background/utils/tester', () => ({}));
 
 let tools;
@@ -175,4 +174,19 @@ test('scripts_write leaves reloading tabs to tab_reload', async () => {
   getScriptById.mockReturnValueOnce({ props: { id: 1 }, meta: { name: 'test' }, config: { enabled: 1 } });
   expect(await tools.scripts_write({ code: '// ==UserScript==' })).toMatchObject({ created: true });
   expect(parseScript.mock.calls[0][0]).not.toHaveProperty('reloadTab');
+});
+
+test('an approved connection is remembered on the extension disk and forgotten on disconnect', async () => {
+  const set = jest.spyOn(chrome.storage.local, 'set');
+  const remove = jest.spyOn(chrome.storage.local, 'remove');
+  try {
+    expect(requestMcpConnection('https://example.com/?port=4321&token=saved')).toBe(true);
+    commands.McpApprove();
+    expect(set).toHaveBeenCalledWith({ mcp: { port: 4321, token: 'saved' } });
+    commands.McpDisconnect();
+    expect(remove).toHaveBeenCalledWith('mcp');
+  } finally {
+    set.mockRestore();
+    remove.mockRestore();
+  }
 });

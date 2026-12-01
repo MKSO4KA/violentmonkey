@@ -12,9 +12,7 @@ import {
   injectContentRealm, isApplied, propsToClear, unregisterScript,
 } from './preinject-core';
 import { prepare, prepareScripts, triageRealms } from './preinject-prepare';
-import {
-  canInjectContentAPI, setContentRealm,
-} from '@/common/browser-scripts-api';
+import { setContentRealm } from '@/common/browser-scripts-api';
 import { reifyRequests } from './requests';
 import { updateVisitedTime } from './script';
 import { flushSession, skippedTabs } from './session-data';

@@ -28,6 +28,8 @@ let invokeContent;
 let nonce;
 let getAttribute;
 let querySelector;
+/** The document's own `readyState`, read through the prototype so a page script cannot fake it */
+const getReadyState = () => describeProperty(Document[PROTO], 'readyState').get.call(document);
 
 // https://bugzil.la/1408996
 let VMInitInjection = window[__.INIT_FUNC_NAME];
@@ -227,7 +229,6 @@ export async function injectScripts(data, info, isXml) {
   }
   const moreData = (more || toContent.length)
     && sendFeedback(toContent, more);
-  const getReadyState = more && describeProperty(Document[PROTO], 'readyState').get;
   const wasInjectableFF = IS_FIREFOX && !nonce && pageInjectable;
   const pageBodyScripts = pageLists?.[BODY];
   if (wasInjectableFF) {
@@ -262,7 +263,7 @@ export async function injectScripts(data, info, isXml) {
   }
   if (more && (data = await moreData)) {
     assign(bridge.cache, data[CACHE]);
-    if (document::getReadyState() === 'loading') {
+    if (getReadyState() === 'loading') {
       await new SafePromise(resolve => {
         /* Since most sites listen to DOMContentLoaded on `document`, we let them run first
          * by listening on `window` which follows `document` when the event bubbles up. */
@@ -510,7 +511,7 @@ async function realmList(runAt) {
 
 /** The `document-end` and `document-idle` buckets, at the moments a browser would run them. */
 async function realmLater() {
-  if (document::getReadyState() === 'loading') {
+  if (getReadyState() === 'loading') {
     await new SafePromise(resolve => on('DOMContentLoaded', resolve, { once: true }));
   }
   await realmAll('end');

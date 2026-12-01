@@ -8,6 +8,9 @@ global.browser = {
       set() {
         return Promise.resolve();
       },
+      remove() {
+        return Promise.resolve();
+      },
     },
   },
   extension: {

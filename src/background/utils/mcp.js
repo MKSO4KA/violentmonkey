@@ -184,7 +184,7 @@ function connect({ port, token }) {
   client?.close();
   current = { port };
   // Remembered before the attempt: a bridge that is briefly down should still be retried later.
-  storage.base.setOne(S_MCP, { port, token });
+  rememberConnection({ port, token });
   client = createClient({
     host: HOST,
     port,
