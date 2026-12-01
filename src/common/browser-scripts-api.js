@@ -24,6 +24,20 @@ export const userScriptsAPI = __.MV3 ? chrome.userScripts : null;
 /** Whether a script's code can still be pushed into a page's content realm as a string. */
 export const canInjectContentAPI = !__.MV3 || !!userScriptsAPI;
 
+/**
+ * Whether the host gave the document an isolated world of its own (`lb-realm`), where a content
+ * script's code string can be evaluated even though the extension's own world has a CSP.
+ *
+ * Only the content script can see that world, so it reports what it found with `GetInjected` and
+ * `InjectionFeedback`, and only the triage those two run is affected. This is deliberately apart
+ * from `canInjectContentAPI`: `registerScriptData` must keep asking the latter, where an early
+ * return is what stops it from calling `userScriptsAPI.register` when there is no such API.
+ */
+export let canInjectContentRealm = false;
+
+/** @param {boolean} val - what the reporting content script saw in its document */
+export const setContentRealm = val => (canInjectContentRealm = !!val);
+
 /** The injector content script: `injected-web.js` sets up the realm bridge, `injected.js` starts
  * injection and runs the content-realm part. Both run in the same isolated world, after which the
  * page realm is set up from a script element. */

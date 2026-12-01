@@ -1,5 +1,5 @@
 import { bindEvents, CONSOLE_METHODS, fireBridgeEvent, META_STR } from '../util';
-import { hostEval, hostEvalSupported } from '../host-eval';
+import { hostEval, hostEvalSupported, realmEval, realmSupported } from '../host-eval';
 import * as bridge from './bridge';
 import { Run } from './cmd-run';
 import { elemByTag, makeElem, nextTask, onElement, sendCmd } from './util';
@@ -15,6 +15,12 @@ let contLists, pageLists;
 let pageInjectable;
 /** @type {?Promise} the host-backed page realm setup, once it was started */
 let pageSandbox;
+/** @type {?Promise} the host's isolated world, once it was asked for */
+let realmSandbox;
+/** Sends a message to the host's isolated world, once it answered */
+let realmPost;
+/** Buckets already handed to a realm, so a second call cannot inject the same scripts twice */
+const delivered = createNullObj();
 let frameEventWnd;
 /** @type {ShadowRoot} */
 let injectedRoot;
@@ -144,6 +150,45 @@ export function injectPageSandbox(data) {
 }
 
 /**
+ * Sets up the isolated world the host created for this document, where a script that asked for
+ * `@inject-into content` runs when the extension's own world cannot `eval`.
+ *
+ * The bundle is the same `injected-web.js` the page realm gets; the spec below is what makes that
+ * instance take the realm branch and talk to this world over the event pair the page bridge uses.
+ * The vault and opener tricks are skipped here: they defend the page realm against a hostile
+ * same-origin opener, and a world the page cannot reach has nothing of the sort to defend against.
+ * @return {Promise<boolean>} whether the world answered
+ */
+export function injectRealmSandbox() {
+  if (realmSandbox) return realmSandbox;
+  const contentId = safeGetUniqId();
+  const webId = safeGetUniqId();
+  const readyId = safeGetUniqId();
+  // Registered before the install, so the world can answer as soon as it is up.
+  realmPost = bindEvents(contentId, webId, msg => bridge.onHandle(msg, CONTENT), true);
+  realmSandbox = new Promise(resolve => {
+    const timer = setTimeout(() => resolve(false), 3000);
+    const done = ok => {
+      clearTimeout(timer);
+      resolve(ok);
+    };
+    window::on(readyId, () => done(true), { capture: true, once: true });
+    realmEval(`window.__lbRealmSpec={content:'${contentId}',web:'${webId}'};`
+      + `(${VMInitInjection})(${IS_FIREFOX})(null,console);`
+      + 'delete window.__lbRealmSpec;'
+      + `window.dispatchEvent(new CustomEvent('${readyId}'))`
+      + `\n//# sourceURL=${VM_UUID}sandbox/injected-web.js`)
+      .then(error => {
+        if (error) {
+          log(ERROR, ['lb-realm'], error);
+          done(false);
+        }
+      });
+  });
+  return realmSandbox;
+}
+
+/**
  * @param {VMInjection} data
  * @param {VMInjection.Info} info
  * @param {boolean} isXml
@@ -169,9 +214,17 @@ export async function injectScripts(data, info, isXml) {
     const handshake = injectPageSandbox(data);
     if (handshake) await handshake;
   }
-  const toContent = data[SCRIPTS]
-    .filter(scr => triageScript(scr) === CONTENT)
-    .map(scr => [scr.id, scr.key.data]);
+  // A content-realm script runs in the host's isolated world when the document has one, and that
+  // world has to exist before the first of them is triaged into it.
+  const realmMode = data[SCRIPTS].length && realmSupported() && await injectRealmSandbox();
+  const toContent = [];
+  for (const scr of data[SCRIPTS]) {
+    // Triage is what puts a script into a realm, so it runs either way; with the host's world the
+    // code never goes through `executeScript`, so the background is not asked to run anything.
+    if (triageScript(scr) === CONTENT && !realmMode) {
+      safePush(toContent, [scr.id, scr.key.data]);
+    }
+  }
   const moreData = (more || toContent.length)
     && sendFeedback(toContent, more);
   const getReadyState = more && describeProperty(Document[PROTO], 'readyState').get;
@@ -184,6 +237,13 @@ export async function injectScripts(data, info, isXml) {
   tardyQueue = createNullObj();
   // Using a callback to avoid a microtask tick when the root element exists or appears.
   await onElement('*', injectAll, 'start');
+  if (realmMode) {
+    // A browser runs registered content scripts at the runAt they asked for, and the host's world
+    // has nobody to do that, so the buckets it would have timed are timed here. `document-body`
+    // rides with `document-start`, the way `executeScript` treats it; `end` and `idle` come after.
+    if (contLists?.[BODY]) await realmAll(BODY);
+    if (contLists?.end || contLists?.idle) realmLater().catch(logging.error);
+  }
   if (pageBodyScripts || contLists?.[BODY]) {
     await onElement(BODY, !wasInjectableFF || !pageBodyScripts ? injectAll : arg => {
       if (didPageLoseInjectability(toContent, pageBodyScripts)) {
@@ -262,6 +322,8 @@ function sendFeedback(toContent, more) {
     [FORCE_CONTENT]: !pageInjectable,
     [CONTENT]: toContent,
     [MORE]: more,
+    // What this document has, so the reply's triage keeps `@inject-into content` scripts content.
+    realm: realmSupported(),
     url: IS_FIREFOX && location.href,
   });
 }
@@ -288,12 +350,12 @@ function triageScript(script) {
   return realm;
 }
 
-function inject(item, iframeCb) {
+function inject(item, iframeCb, toRealm) {
   const { code } = item;
   const isCodeArray = isObject(code);
-  if (hostEvalSupported()) {
+  if (toRealm || hostEvalSupported()) {
     // The promise matters for `@unwrap`, whose `Run` must not happen before the code is there.
-    return hostEval(isCodeArray ? code.join('') : code)
+    return (toRealm ? realmEval : hostEval)(isCodeArray ? code.join('') : code)
       .then(error => { if (error) log(ERROR, [item.displayName], error); })
       .then(iframeCb);
   }
@@ -362,6 +424,11 @@ function injectAll(runAt) {
   }
   let res;
   for (let inPage = 1; inPage >= 0; inPage--) {
+    if (!inPage && realmPost) {
+      // Content-realm scripts live in the host's world, which also needs their code handed over.
+      res = realmAll(runAt) || res;
+      continue;
+    }
     const realm = inPage ? PAGE : CONTENT;
     const lists = inPage ? pageLists : contLists;
     const items = lists?.[runAt];
@@ -398,8 +465,62 @@ async function injectPageList(runAt) {
   }
 }
 
+/**
+ * Delivers one bucket of content-realm scripts to the host's world: the script data first, so the
+ * setter for each script key is in place, then the code of each, which a browser would have run by
+ * itself had the script been registered with it.
+ * @param {VMScriptRunAt} runAt
+ * @return {Promise<void> | void}
+ */
+function realmAll(runAt) {
+  const items = contLists?.[runAt];
+  const key = `${CONTENT}:${runAt}`;
+  if (!items || delivered[key]) return;
+  delivered[key] = 1;
+  bridge.post('ScriptData', { items, info: injectedInfo[CONTENT], logCapture: isLogCapture() }, CONTENT);
+  injectedInfo[CONTENT] = false; // must be a sendable value to have own prop in the receiver
+  injectedRealms[CONTENT] = true;
+  for (const { id, meta: { grant } } of items) {
+    tardyQueue[id] = 1;
+    if (!grant.length) bridge.grantless[CONTENT] = 1;
+  }
+  nextTask()::then(() => tardyQueueCheck(items));
+  return realmList(runAt);
+}
+
+/** @param {VMScriptRunAt} runAt */
+async function realmList(runAt) {
+  for (const scr of contLists[runAt]) {
+    if (runAt === 'idle') await nextTask();
+    if (runAt === 'end') await 0;
+    // The injection usually carries the code, but a fast path prepared before the document (`xhr`)
+    // cannot know the host has a world here, so it is asked for when it is missing.
+    const code = scr.code || await sendCmd('GetWrappedCode', { id: scr.id });
+    if (!code) {
+      log(ERROR, [scr.displayName], 'the host realm got no code');
+      continue;
+    }
+    scr.code = ''; // one shot: the world has the code once it answers
+    tardyQueueCheck([scr]);
+    // The realm installed a setter for the script's key, so the assignment at the start of this
+    // code is what runs the script, the same way a browser-run content script starts.
+    await inject({ code, displayName: scr.displayName }, null, true);
+  }
+}
+
+/** The `document-end` and `document-idle` buckets, at the moments a browser would run them. */
+async function realmLater() {
+  if (document::getReadyState() === 'loading') {
+    await new SafePromise(resolve => on('DOMContentLoaded', resolve, { once: true }));
+  }
+  await realmAll('end');
+  await nextTask();
+  await realmAll('idle');
+}
+
 function setupContentInvoker() {
-  invokeContent = VMInitInjection(IS_FIREFOX)(bridge.onHandle, logging);
+  // With a host realm the content scripts live there, and this world only relays their messages.
+  invokeContent = realmPost || VMInitInjection(IS_FIREFOX)(bridge.onHandle, logging);
   const postViaBridge = bridge.post;
   bridge.setPost((cmd, params, realm, node) => {
     (realm === CONTENT ? invokeContent : postViaBridge)(cmd, params, undefined, node);

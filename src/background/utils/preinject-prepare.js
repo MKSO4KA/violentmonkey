@@ -1,5 +1,5 @@
 import { getScriptName, getScriptPrettyUrl, getUniqId, leaseBlobUrl } from '@/common';
-import { canInjectContentAPI } from '@/common/browser-scripts-api';
+import { canInjectContentAPI, canInjectContentRealm, setContentRealm } from '@/common/browser-scripts-api';
 import {
   __CODE, CACHE_KEYS, HOMEPAGE_URL, kDownloadMode, KNOWN_INJECT_INTO, kOrigTag, kTag, META_STR,
   METABLOCK_RE, NEWLINE_END_RE, PROMISE, TL_AWAIT, UNWRAP,
@@ -50,13 +50,14 @@ export const normalizeScriptRealm = (custom, meta) => (
   normalizeRealm(custom[INJECT_INTO] || meta[INJECT_INTO])
 );
 /**
- * A content realm can only compile a code string where `chrome.userScripts` exists, so without it
- * a script that asked for one runs in the page realm instead: it loses the isolation, but running
- * beats not running, and every other part of the injection stays the same. A forced content realm
- * (an XML document) keeps its own path, where the safety of the document decides.
+ * A content realm needs somewhere that can compile a code string: `chrome.userScripts`, or the
+ * isolated world the host installed (`lb-realm`), where the content script evaluates the code
+ * itself. Without either, a script that asked for one runs in the page realm instead: it loses the
+ * isolation, but running beats not running, and the rest of the injection stays the same. A forced
+ * content realm (an XML document) keeps its own path, where the safety of the document decides.
  */
 const isContentRealm = (val, force) => (
-  force ? val !== PAGE : val === CONTENT && canInjectContentAPI
+  force ? val !== PAGE : val === CONTENT && (canInjectContentAPI || canInjectContentRealm)
 );
 
 /**
@@ -64,6 +65,9 @@ const isContentRealm = (val, force) => (
  * @param {VMInjection.Bag} bag
  */
 export function prepareXhrBlob({ [kResponseHeaders]: responseHeaders, frameId, tabId, url }, bag) {
+  // The blob is built before the document exists, so no content script has reported a host realm:
+  // this triage is the pessimistic one, and a `@inject-into content` script falls back to the page.
+  setContentRealm(false);
   triageRealms(bag[INJECT][SCRIPTS], bag[FORCE_CONTENT], tabId, frameId, bag);
   const blob = new Blob([JSON.stringify(bag[INJECT])]);
   if (__.MV3) {
@@ -291,8 +295,12 @@ export function triageRealms(scripts, forceContent, tabId, frameId, bag) {
         const [, i, from, to] = metaStr;
         metaStr[0] = scr[__CODE][i].slice(from, to);
       }
-      code = '';
-      toContent.push([scr.id, scr.key.data]);
+      /* The host's isolated world is fed by the content script, so its code travels with the
+       * injection. `chrome.userScripts` hands the code over on its own instead — but only when it
+       * is the one running the script, which a host with a realm of its own does not need. */
+      const bgRunsCode = canInjectContentAPI && !canInjectContentRealm;
+      code = bgRunsCode ? '' : scr[__CODE];
+      if (bgRunsCode) toContent.push([scr.id, scr.key.data]);
     } else {
       // Asked for the content realm, which this build cannot compile: the page realm runs it.
       if (scr[INJECT_INTO] === CONTENT) scr[INJECT_INTO] = PAGE;

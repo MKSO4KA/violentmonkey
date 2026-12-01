@@ -210,6 +210,10 @@ function onHeadersReceived(info) {
 }
 
 export function injectContentRealm(toContent, tabId, frameId) {
+  // Without `chrome.userScripts` nothing can be compiled in the extension's world, and
+  // `executeScript` would fall back to the page realm: a host that gave the document a realm of its
+  // own is fed by the content script instead, so this path has nothing to do for it.
+  if (!canInjectContentAPI) return;
   for (const [id, dataKey] of toContent) {
     const scr = cache.get(S_SCRIPT_PRE + id); // TODO: recreate if expired?
     if (!scr || scr.key.data !== dataKey) continue;
@@ -220,6 +224,19 @@ export function injectContentRealm(toContent, tabId, frameId) {
         err => markFailed(tabId, frameId, id, `${err?.message || err}`),
       );
   }
+}
+
+/**
+ * The wrapped code of a prepared script: what a browser would compile in the extension's world, and
+ * what the host's isolated world evaluates instead when `chrome.userScripts` is missing.
+ *
+ * The injection usually carries it, but a fast path prepared before the document (the header blob)
+ * cannot know that the host has such a world, so the content script asks for it here.
+ * @param {number} id
+ * @return {string[] | void}
+ */
+export function getWrappedCode(id) {
+  return cache.get(S_SCRIPT_PRE + id)?.[__CODE];
 }
 
 // TODO: rework the whole thing to register scripts individually with real `matches`

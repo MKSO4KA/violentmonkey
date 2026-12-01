@@ -12,6 +12,13 @@ import { safeConcat } from './util';
 
 // Make sure to call safe::methods() in code that may run after userscripts
 
+/**
+ * The host puts this on `window` before calling the bundle in an isolated world of its own, so the
+ * instance there knows it is the one that runs content-realm code (`lb-realm` in LiteBrowser).
+ * The same literal is written by `content/inject.js`, which installs the bundle there.
+ */
+const kRealmSpec = '__lbRealmSpec';
+
 const toRun = createNullObj();
 const gmis = createNullObj();
 const grantlessUsage = createNullObj();
@@ -42,6 +49,19 @@ VMInitInjection = (invokeHost, console) => {
         reportLog(this, args);
       };
     }
+  } else if (global[kRealmSpec]) {
+    /* The host installed this bundle into an isolated world of its own (`lb-realm`), because the
+     * extension's own world has a CSP that forbids `eval`: the code of a `@inject-into content`
+     * script runs here instead, still out of the page's reach. That world and ours share only the
+     * DOM, so the transport is the event pair the page realm uses, with the ids passed in at
+     * install time; `bridge.setMode(CONTENT)` keeps the GMI and the wrapper content-shaped. */
+    const { content, web } = global[kRealmSpec];
+    delete global[kRealmSpec];
+    bridge.setMode(CONTENT);
+    bridge.setPost(bindEvents(web, content, bridge.onHandle));
+    global.browser = global.chrome = undefined;
+    logging = console; // eslint-disable-line no-global-assign
+    return (cmd, data, realm, node) => bridge.onHandle({ cmd, data, node });
   } else {
     bridge.setMode(CONTENT);
     bridge.setPost((cmd, data, node) => invokeHost({ cmd, data, node }, CONTENT));

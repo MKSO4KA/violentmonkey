@@ -8,10 +8,13 @@ import { clearNotifications } from './notifications';
 import { addMenuConfig, setMenus } from './page-menu-commands';
 import { popupTabs } from './popup-tracker';
 import {
-  cache, clearFrameData, contentScriptsAPI, CSAPI_REG, downloadMode, getKey, injectContentRealm,
-  isApplied, propsToClear, unregisterScript,
+  cache, clearFrameData, contentScriptsAPI, CSAPI_REG, downloadMode, getKey, getWrappedCode,
+  injectContentRealm, isApplied, propsToClear, unregisterScript,
 } from './preinject-core';
 import { prepare, prepareScripts, triageRealms } from './preinject-prepare';
+import {
+  canInjectContentAPI, setContentRealm,
+} from '@/common/browser-scripts-api';
 import { reifyRequests } from './requests';
 import { updateVisitedTime } from './script';
 import { flushSession, skippedTabs } from './session-data';
@@ -29,8 +32,16 @@ addOwnCommands({
 });
 
 addPublicCommands({
+  /**
+   * The wrapped code of a script for a host that evaluates it in a world of its own (`lb-realm`).
+   * The injection normally carries it; a fast path prepared before the document does not.
+   * @return {string[] | void}
+   */
+  GetWrappedCode({ id }) {
+    return getWrappedCode(id);
+  },
   /** @return {Promise<VMInjection>} */
-  async GetInjected({ url, [FORCE_CONTENT]: forceContent, done }, src) {
+  async GetInjected({ url, [FORCE_CONTENT]: forceContent, done, realm }, src) {
     const { tab, [kFrameId]: frameId, [kTop]: isTop } = src;
     const frameDoc = getFrameDocId(isTop, src[kDocumentId], frameId);
     const tabId = tab.id;
@@ -65,6 +76,9 @@ addPublicCommands({
       startLoad(tabId, url, granted);
     }
     if (scripts) {
+      // The content script reports whether the host gave it an isolated world, so this triage runs
+      // with the truth for this document instead of guessing.
+      setContentRealm(realm);
       triageRealms(scripts, bag[FORCE_CONTENT] || forceContent, tabId, frameId, bag);
       recordScripts(tabId, frameId, scripts, { reset: true });
       addValueOpener(scripts, tabId, frameDoc);
@@ -90,6 +104,7 @@ addPublicCommands({
     [FORCE_CONTENT]: forceContent,
     [CONTENT]: items,
     [MORE]: moreKey,
+    realm,
     url,
   }, src) {
     if (!isApplied) return; // the user disabled injection right after page started loading
@@ -104,6 +119,7 @@ addPublicCommands({
       || { [SCRIPTS]: [] }; // scripts got removed or the url got blacklisted after GetInjected
     const envCache = (env[PROMISE] ? await env[PROMISE] : env)[S_CACHE];
     const scripts = prepareScripts(env);
+    setContentRealm(realm);
     triageRealms(scripts, forceContent, tabId, frameId);
     recordScripts(tabId, frameId, scripts);
     addValueOpener(scripts, tabId, getFrameDocId(isTop, src[kDocumentId], frameId));

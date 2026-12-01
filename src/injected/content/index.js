@@ -8,7 +8,12 @@ import { download } from './requests';
 import './tabs';
 import { sendCmd } from './util';
 import { isEmpty, XHR_COOKIE_RE } from '../util';
+import { realmInit } from '../host-eval';
 import { Run, finish } from './cmd-run';
+
+// The host's isolated world hands its token to the first `hello` only, and a page script that got
+// there first would be able to run code in it: this has to run before anything else in the document.
+const hasHostRealm = realmInit();
 
 // Make sure to call obj::method() in code that may run after CONTENT userscripts
 async function init() {
@@ -25,6 +30,9 @@ async function init() {
     // XML document's appearance breaks when script elements are added
     [FORCE_CONTENT]: isXml,
     done: !!(regData || xhrData),
+    // Whether this document has the host's isolated world: the background cannot see it, and only
+    // a `@inject-into content` script's triage depends on the answer.
+    realm: hasHostRealm,
   }, {
     retry: true,
   });
