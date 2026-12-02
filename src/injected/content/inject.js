@@ -1,5 +1,5 @@
 import { bindEvents, CONSOLE_METHODS, fireBridgeEvent, META_STR } from '../util';
-import { hostEval, hostEvalSupported, realmEval, realmSupported } from '../host-eval';
+import { hostEval, hostEvalSupported, isRealmGone, realmEval, realmSupported } from '../host-eval';
 import * as bridge from './bridge';
 import { Run } from './cmd-run';
 import { elemByTag, makeElem, nextTask, onElement, sendCmd } from './util';
@@ -374,8 +374,10 @@ function inject(item, iframeCb, toRealm) {
   if (toRealm || hostEvalSupported()) {
     // The promise matters for `@unwrap`, whose `Run` must not happen before the code is there.
     return (toRealm ? realmEval : hostEval)(isCodeArray ? code.join('') : code)
-      .then(error => { if (error) log(ERROR, [item.displayName], error); })
-      .then(iframeCb);
+      // The answer must survive: a caller decides what a failed run means, and dropping it here
+      // left every failure looking like a successful injection.
+      .then(error => { if (error) log(ERROR, [item.displayName], error); return error; })
+      .then(iframeCb && (() => iframeCb()));
   }
   const script = makeElem('script', !isCodeArray && code);
   // Firefox ignores sourceURL comment when a syntax error occurs so we'll print the name manually
@@ -527,6 +529,7 @@ async function fallbackToPage(items) {
     const code = scr.code || await sendCmd('GetWrappedCode', { id: scr.id });
     if (!code) {
       log(ERROR, [scr.displayName], 'no code for a script that lost its realm');
+      reportFailure(scr, 'no code for a script that lost its realm');
       continue;
     }
     scr.code = '';
@@ -549,6 +552,7 @@ async function realmList(runAt, items) {
     const code = scr.code || await sendCmd('GetWrappedCode', { id: scr.id });
     if (!code) {
       log(ERROR, [scr.displayName], 'the host realm got no code');
+      reportFailure(scr, 'the host realm got no code');
       continue;
     }
     scr.code = ''; // one shot: the world has the code once it answers
@@ -556,18 +560,34 @@ async function realmList(runAt, items) {
     // The realm installed a setter for the script's key, so the assignment at the start of this
     // code is what runs the script, the same way a browser-run content script starts.
     const error = await inject({ code, displayName: scr.displayName }, null, true);
-    if (error) {
+    if (error && isRealmGone(error)) {
       // The world answered the handshake and then died: this script and the rest run in the page.
-      log(ERROR, [scr.displayName], error);
       realmMode = false;
       realmSandbox = null;
       realmPost = null;
       await fallbackToPage([scr]);
+    } else if (error) {
+      /* The world took the code, so the script belongs to the content realm, and this run is the
+       * only one there is: a wrapped script whose code failed never reached its setter, and nothing
+       * would report a run afterwards. The failure goes to the background, where the MCP tools read
+       * it, instead of leaving the script looking like it is still starting. */
+      Run(scr.id, CONTENT);
+      reportFailure(scr, error);
     } else if (scr.meta.unwrap) {
       // Nothing sends `Run` for unwrapped code: it has no setter to trigger the receiver's callback.
-      Run(scr.id);
+      Run(scr.id, CONTENT);
     }
   }
+}
+
+/**
+ * Tells the background a script did not run, so its record is not left "pending" and a log entry is
+ * there for an agent watching the tab. The error itself is already in the console, see `inject()`.
+ * @param {VMInjection.Script} scr
+ * @param {?string | Error} error
+ */
+function reportFailure({ id }, error) {
+  sendCmd('MarkFailed', { id, error: `${error?.message || error}` }).catch(logging.error);
 }
 
 /** The `document-end` and `document-idle` buckets, at the moments a browser would run them. */

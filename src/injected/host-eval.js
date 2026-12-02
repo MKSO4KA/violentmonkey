@@ -113,6 +113,21 @@ const readDetail = (evt) => {
   }
 };
 
+/** The world never answered, so this document cannot use it anymore. */
+export const REALM_NO_ANSWER = 'the isolated world did not answer';
+/** The world refused the request itself (handshake, token, replay): it will not take code either. */
+export const REALM_REFUSED = 'refused by the isolated world: ';
+
+/**
+ * Whether an answer from the world means the world is unusable, rather than the code it was given
+ * failing on its own. Only the former may send the script somewhere else: a broken script re-run in
+ * the page would fail there too, and tearing the world down would hide it from the rest of the
+ * document.
+ * @param {string} error - an answer of `realmEval`
+ */
+export const isRealmGone = error => error === REALM_NO_ANSWER
+  || `${error}`::slice(0, REALM_REFUSED.length) === REALM_REFUSED;
+
 /**
  * Runs `code` in the host's isolated world, which belongs to the host and to the extension only.
  *
@@ -122,7 +137,7 @@ const readDetail = (evt) => {
 export function realmEval(code) {
   const token = safeGetUniqId();
   return new Promise(resolve => {
-    const timer = setTimeout(() => done('the isolated world did not answer'), 5000);
+    const timer = setTimeout(() => done(REALM_NO_ANSWER), 5000);
     const done = error => {
       clearTimeout(timer);
       window::off(REALM_RESPONSE, onDone, true);
@@ -135,7 +150,7 @@ export function realmEval(code) {
     };
     const onDenied = evt => {
       const detail = readDetail(evt);
-      if (detail && detail.token === token) done(`refused by the isolated world: ${detail.reason}`);
+      if (detail && detail.token === token) done(REALM_REFUSED + detail.reason);
     };
     window::on(REALM_RESPONSE, onDone, true);
     window::on(REALM_DENIED, onDenied, true);

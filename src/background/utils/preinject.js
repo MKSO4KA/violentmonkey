@@ -21,7 +21,7 @@ import {
 } from './storage';
 import { getFrameDocId, getFrameDocIdAsObj } from './tabs';
 import { addValueOpener, reifyValueOpener } from './values';
-import { recordScripts, markRun, startLoad, isActive } from './mcp-observe';
+import { addLogs, recordScripts, markFailed, markRun, startLoad, isActive } from './mcp-observe';
 import { hasGrant } from './mcp-grants';
 import { startDocument } from './mcp-execution';
 
@@ -37,6 +37,22 @@ addPublicCommands({
    */
   GetWrappedCode({ id }) {
     return getWrappedCode(id);
+  },
+  /**
+   * A script the content script could not run: the host's world refused the code, or the code itself
+   * failed before it started. Without this report the record stays "pending" for the MCP tools and
+   * the popup keeps showing the script as still starting.
+   */
+  MarkFailed({ id, error }, src) {
+    const tabId = src.tab?.id;
+    if (tabId == null) return;
+    const msg = `${error || 'the script did not run'}`;
+    markFailed(tabId, src[kFrameId] || 0, +id, msg);
+    // `vm_script_logs` reads the log buffer, and an agent watching the tab expects to see the
+    // reason there, not only in the page's console.
+    if (isActive()) {
+      addLogs(tabId, [{ scriptId: +id, text: `the script did not run: ${msg}` }]);
+    }
   },
   /** @return {Promise<VMInjection>} */
   async GetInjected({ url, [FORCE_CONTENT]: forceContent, done, realm }, src) {
