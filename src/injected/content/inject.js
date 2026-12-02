@@ -1,4 +1,4 @@
-import { bindEvents, CONSOLE_METHODS, fireBridgeEvent, META_STR } from '../util';
+import { __CODE, bindEvents, CONSOLE_METHODS, fireBridgeEvent, META_STR } from '../util';
 import { hostEval, hostEvalSupported, isRealmGone, realmEval, realmSupported } from '../host-eval';
 import * as bridge from './bridge';
 import { Run } from './cmd-run';
@@ -500,7 +500,11 @@ async function realmAll(runAt) {
   if (!fresh?.length) return;
   for (const scr of fresh) delivered[scr.id] = 1;
   if (!await ensureRealmMode(fresh)) return fallbackToPage(fresh);
-  bridge.post('ScriptData', { items: fresh, info: injectedInfo[CONTENT], logCapture: isLogCapture() }, CONTENT);
+  bridge.post('ScriptData', {
+    items: fresh.map(withoutSource),
+    info: injectedInfo[CONTENT],
+    logCapture: isLogCapture(),
+  }, CONTENT);
   injectedInfo[CONTENT] = false; // must be a sendable value to have own prop in the receiver
   injectedRealms[CONTENT] = true;
   for (const { id, meta: { grant } } of fresh) {
@@ -509,6 +513,24 @@ async function realmAll(runAt) {
   }
   nextTask()::then(() => tardyQueueCheck(fresh));
   return realmList(runAt, fresh);
+}
+
+/**
+ * What the host's world is told about a script: everything but its source.
+ *
+ * The world installs the setter for the script's key from this item and builds the GM API wrapper
+ * from it, while the code itself arrives separately, through `realmEval`. An item it was handed
+ * stays in that world's own map for the rest of the document's life, so a source carried along with
+ * it would stay alive long after the script ran. `__CODE` holds the same chunks under a symbol, so
+ * it is dropped as well — `assign` copies symbol properties, unlike a serialization.
+ * @param {VMInjection.Script} scr
+ * @return {VMInjection.Script}
+ */
+function withoutSource(scr) {
+  const copy = assign(createNullObj(), scr);
+  delete copy.code;
+  delete copy[__CODE];
+  return copy;
 }
 
 /** Brings the host's world up for a bucket that appeared after the first one. */

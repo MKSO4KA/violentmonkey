@@ -6,6 +6,9 @@
 
 const mockRealmEval = jest.fn();
 const mockSendCmd = jest.fn();
+const mockPost = jest.fn();
+/** Stands for `__CODE` of `@/common/consts`: the injected bundle gets it through `@/injected/util`. */
+const mockCode = Symbol('code');
 
 jest.mock('@/injected/host-eval', () => ({
   ...jest.requireActual('@/injected/host-eval'),
@@ -20,7 +23,7 @@ jest.mock('@/injected/content/bridge', () => ({
   injectInto: 'content',
   onScripts: [],
   pathMaps: {},
-  post: () => {},
+  post: (...args) => mockPost(...args),
   setCache: () => ({}),
   setPathMaps: () => {},
   setPost: () => {},
@@ -40,6 +43,7 @@ jest.mock('@/injected/content/util', () => ({
 jest.mock('@/injected/util', () => ({
   CONSOLE_METHODS: [],
   META_STR: 'metaStr',
+  __CODE: mockCode,
   bindEvents: () => () => {},
   fireBridgeEvent: () => {},
 }));
@@ -56,6 +60,7 @@ beforeEach(() => {
   answers = [];
   // The console keeps the details in a real browser; the test only cares about the reports.
   global.log = jest.fn();
+  mockPost.mockReset();
   mockRealmEval.mockReset();
   mockRealmEval.mockImplementation(async (code) => {
     const ready = READY_RE.exec(code);
@@ -95,6 +100,7 @@ const injection = scripts => ({
 });
 
 const markFailedCalls = () => mockSendCmd.mock.calls.filter(([cmd]) => cmd === 'MarkFailed');
+const scriptDataCalls = () => mockPost.mock.calls.filter(([cmd]) => cmd === 'ScriptData');
 
 test('an unwrapped script run in the host realm reports a run in CONTENT', async () => {
   answers = [null, null]; // the install, then the script
@@ -133,4 +139,32 @@ test('a script the world was given but the host has no code for is reported as f
   expect(markFailedCalls()).toEqual([['MarkFailed', { id: 7, error: 'the host realm got no code' }]]);
   // Nothing ran, so nothing may be marked as run.
   expect(bridge.ids[7]).toBeUndefined();
+});
+
+test('the world is given the script data without its source, and the code afterwards', async () => {
+  answers = [null, null]; // the install, then the script
+  const chunks = ['/* the code */\n', 'run();'];
+  const script = makeScript({ unwrap: false });
+  script.code = chunks;
+  script[mockCode] = chunks; // the same chunks, which the background keeps under a symbol
+  await injectScripts(injection([script]), { gmi: {} }, false);
+  const [[cmd, data, realm]] = scriptDataCalls();
+  expect(cmd).toBe('ScriptData');
+  expect(realm).toBe(CONTENT);
+  const [item] = data.items;
+  // The world installs the setter of the script's key and builds the GM API wrapper from this item,
+  // and keeps it for the rest of the document's life, so the source must not ride along with it.
+  expect(item).not.toBe(script);
+  expect('code' in item).toBe(false);
+  expect(item[mockCode]).toBeUndefined();
+  expect(item.id).toBe(7);
+  expect(item.key).toEqual(script.key);
+  // The code itself still reached the world, and the data was posted before it, so the setter of
+  // the key is in place when the code assigns to it (a browser runs a content script the same way).
+  expect(mockRealmEval.mock.calls[1]).toEqual([chunks.join('')]);
+  expect(mockPost.mock.invocationCallOrder[0])
+    .toBeLessThan(mockRealmEval.mock.invocationCallOrder[1]);
+  // Stripping made no hole in the content script: it kept its own copy of the source, so nothing
+  // has to ask the background for it (`GetWrappedCode` stays a fast-path fallback).
+  expect(mockSendCmd).not.toHaveBeenCalledWith('GetWrappedCode', expect.anything());
 });
