@@ -152,8 +152,13 @@ export function prepareScripts(env) {
       id = script.props.id;
       key = S_SCRIPT_PRE + id;
       script = cache.get(key) || cache.put(key, prepareScript(script, env));
-      scripts[i] = script;
     }
+    /* One injection, one copy. A cached script is shared by every document that starts within its
+     * lifetime, while the triage below decides `@inject-into` and `code` per document. Writing that
+     * decision into the cached object would let one document without a realm turn a
+     * `@inject-into content` script into a page script for every document in the cache window. */
+    script = { ...script, [META_STR]: script[META_STR].slice() };
+    scripts[i] = script;
     if (script[INJECT_INTO] !== CONTENT) {
       env[PAGE] = true; // for registerScriptData
     }
@@ -303,6 +308,8 @@ export function triageRealms(scripts, forceContent, tabId, frameId, bag) {
       if (bgRunsCode) toContent.push([scr.id, scr.key.data]);
     } else {
       // Asked for the content realm, which this build cannot compile: the page realm runs it.
+      // This is a per-document decision: `scr` is this injection's own copy (see `prepareScripts`),
+      // so the cache keeps the script's original `@inject-into` for the next document.
       if (scr[INJECT_INTO] === CONTENT) scr[INJECT_INTO] = PAGE;
       metaStr[0] = '';
       code = forceContent ? ID_BAD_REALM : scr[__CODE];
