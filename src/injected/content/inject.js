@@ -17,9 +17,12 @@ let pageInjectable;
 let pageSandbox;
 /** @type {?Promise} the host's isolated world, once it was asked for */
 let realmSandbox;
+/** Whether the host's world is up and takes code: decided per document, and it can be lost later. */
+let realmMode;
 /** Sends a message to the host's isolated world, once it answered */
 let realmPost;
 /** Buckets already handed to a realm, so a second call cannot inject the same scripts twice */
+/** Content-realm scripts whose data and code have already been handed to the world. */
 const delivered = createNullObj();
 let frameEventWnd;
 /** @type {ShadowRoot} */
@@ -187,6 +190,15 @@ export function injectRealmSandbox() {
         }
       });
   });
+  // A world that never answered must leave nothing behind: the scripts it was meant to run belong to
+  // the page realm then, and a later document is free to try again.
+  realmSandbox.then(ok => {
+    if (!ok) {
+      realmSandbox = null;
+      realmPost = null;
+      realmMode = false;
+    }
+  });
   return realmSandbox;
 }
 
@@ -218,7 +230,7 @@ export async function injectScripts(data, info, isXml) {
   }
   // A content-realm script runs in the host's isolated world when the document has one, and that
   // world has to exist before the first of them is triaged into it.
-  const realmMode = data[SCRIPTS].length && realmSupported() && await injectRealmSandbox();
+  realmMode = data[SCRIPTS].length && realmSupported() && await injectRealmSandbox();
   const toContent = [];
   for (const scr of data[SCRIPTS]) {
     // Triage is what puts a script into a realm, so it runs either way; with the host's world the
@@ -273,6 +285,11 @@ export async function injectScripts(data, info, isXml) {
     }
     if (wasInjectableFF && didPageLoseInjectability(toContent, data[SCRIPTS])) {
       sendFeedback(toContent);
+    }
+    // A document whose first batch carried no content scripts still receives them here, and
+    // `injectAll` needs the world's relay to deliver one: without it they would be dropped.
+    if (!realmMode && realmSupported() && data[SCRIPTS].some(scr => scr[INJECT_INTO] === CONTENT)) {
+      realmMode = await injectRealmSandbox();
     }
     for (const scr of data[SCRIPTS]) {
       triageScript(scr);
@@ -473,25 +490,58 @@ async function injectPageList(runAt) {
  * @param {VMScriptRunAt} runAt
  * @return {Promise<void> | void}
  */
-function realmAll(runAt) {
+async function realmAll(runAt) {
   const items = contLists?.[runAt];
-  const key = `${CONTENT}:${runAt}`;
-  if (!items || delivered[key]) return;
-  delivered[key] = 1;
-  bridge.post('ScriptData', { items, info: injectedInfo[CONTENT], logCapture: isLogCapture() }, CONTENT);
+  // Delivery is tracked per script: a bucket can grow after it was first delivered (`more`, a later
+  // batch), and a bucket-level flag would silently drop every script added afterwards.
+  const fresh = items?.filter(scr => !delivered[scr.id]);
+  if (!fresh?.length) return;
+  for (const scr of fresh) delivered[scr.id] = 1;
+  if (!await ensureRealmMode(fresh)) return fallbackToPage(fresh);
+  bridge.post('ScriptData', { items: fresh, info: injectedInfo[CONTENT], logCapture: isLogCapture() }, CONTENT);
   injectedInfo[CONTENT] = false; // must be a sendable value to have own prop in the receiver
   injectedRealms[CONTENT] = true;
-  for (const { id, meta: { grant } } of items) {
+  for (const { id, meta: { grant } } of fresh) {
     tardyQueue[id] = 1;
     if (!grant.length) bridge.grantless[CONTENT] = 1;
   }
-  nextTask()::then(() => tardyQueueCheck(items));
-  return realmList(runAt);
+  nextTask()::then(() => tardyQueueCheck(fresh));
+  return realmList(runAt, fresh);
 }
 
-/** @param {VMScriptRunAt} runAt */
-async function realmList(runAt) {
-  for (const scr of contLists[runAt]) {
+/** Brings the host's world up for a bucket that appeared after the first one. */
+async function ensureRealmMode(items) {
+  if (realmMode) return true;
+  if (!items?.length || !realmSupported()) return false;
+  realmMode = !!(await injectRealmSandbox());
+  return realmMode;
+}
+
+/**
+ * Runs content-realm scripts in the page realm, which is what a document whose world failed gets:
+ * the isolation is gone, but a script that runs beats a script that silently vanished.
+ * @param {VMInjection.Script[]} items
+ */
+async function fallbackToPage(items) {
+  for (const scr of items) {
+    const code = scr.code || await sendCmd('GetWrappedCode', { id: scr.id });
+    if (!code) {
+      log(ERROR, [scr.displayName], 'no code for a script that lost its realm');
+      continue;
+    }
+    scr.code = '';
+    tardyQueueCheck([scr]);
+    await inject({ code, displayName: scr.displayName }, null, false);
+    if (scr.meta.unwrap) Run(scr.id);
+  }
+}
+
+/**
+ * @param {VMScriptRunAt} runAt
+ * @param {VMInjection.Script[]} items - the scripts this call delivers, already marked as delivered
+ */
+async function realmList(runAt, items) {
+  for (const scr of items) {
     if (runAt === 'idle') await nextTask();
     if (runAt === 'end') await 0;
     // The injection usually carries the code, but a fast path prepared before the document (`xhr`)
@@ -505,7 +555,18 @@ async function realmList(runAt) {
     tardyQueueCheck([scr]);
     // The realm installed a setter for the script's key, so the assignment at the start of this
     // code is what runs the script, the same way a browser-run content script starts.
-    await inject({ code, displayName: scr.displayName }, null, true);
+    const error = await inject({ code, displayName: scr.displayName }, null, true);
+    if (error) {
+      // The world answered the handshake and then died: this script and the rest run in the page.
+      log(ERROR, [scr.displayName], error);
+      realmMode = false;
+      realmSandbox = null;
+      realmPost = null;
+      await fallbackToPage([scr]);
+    } else if (scr.meta.unwrap) {
+      // Nothing sends `Run` for unwrapped code: it has no setter to trigger the receiver's callback.
+      Run(scr.id);
+    }
   }
 }
 
