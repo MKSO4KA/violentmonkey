@@ -3,6 +3,8 @@ import { onClientMessage } from '@/common/messaging-sw';
 import { autoSync } from './sync/sync-engine';
 import { checkRemove, getData } from './utils/db';
 import { addOwnCommands, init } from './utils/init';
+// Registers its port listener on the worker's start, which is what keeps a page's ping answered.
+import './utils/keepalive';
 import { removeNotification } from './utils/notifications';
 import { getAllOptions } from './utils/options';
 import { initPopup } from './utils/popup-tracker';

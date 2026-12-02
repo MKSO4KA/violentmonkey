@@ -7,6 +7,8 @@
 const mockRealmEval = jest.fn();
 const mockSendCmd = jest.fn();
 const mockPost = jest.fn();
+/** The world's own channel: what a content-realm bucket is delivered through. */
+const mockRealmPost = jest.fn();
 /** Stands for `__CODE` of `@/common/consts`: the injected bundle gets it through `@/injected/util`. */
 const mockCode = Symbol('code');
 
@@ -44,7 +46,7 @@ jest.mock('@/injected/util', () => ({
   CONSOLE_METHODS: [],
   META_STR: 'metaStr',
   __CODE: mockCode,
-  bindEvents: () => () => {},
+  bindEvents: () => (...args) => mockRealmPost(...args),
   fireBridgeEvent: () => {},
 }));
 
@@ -100,7 +102,7 @@ const injection = scripts => ({
 });
 
 const markFailedCalls = () => mockSendCmd.mock.calls.filter(([cmd]) => cmd === 'MarkFailed');
-const scriptDataCalls = () => mockPost.mock.calls.filter(([cmd]) => cmd === 'ScriptData');
+const scriptDataCalls = () => mockRealmPost.mock.calls.filter(([cmd]) => cmd === 'ScriptData');
 
 test('an unwrapped script run in the host realm reports a run in CONTENT', async () => {
   answers = [null, null]; // the install, then the script
@@ -148,9 +150,9 @@ test('the world is given the script data without its source, and the code afterw
   script.code = chunks;
   script[mockCode] = chunks; // the same chunks, which the background keeps under a symbol
   await injectScripts(injection([script]), { gmi: {} }, false);
-  const [[cmd, data, realm]] = scriptDataCalls();
+  // The world's own channel carries the realm by itself, so the call names no realm.
+  const [[cmd, data]] = scriptDataCalls();
   expect(cmd).toBe('ScriptData');
-  expect(realm).toBe(CONTENT);
   const [item] = data.items;
   // The world installs the setter of the script's key and builds the GM API wrapper from this item,
   // and keeps it for the rest of the document's life, so the source must not ride along with it.
@@ -162,7 +164,7 @@ test('the world is given the script data without its source, and the code afterw
   // The code itself still reached the world, and the data was posted before it, so the setter of
   // the key is in place when the code assigns to it (a browser runs a content script the same way).
   expect(mockRealmEval.mock.calls[1]).toEqual([chunks.join('')]);
-  expect(mockPost.mock.invocationCallOrder[0])
+  expect(mockRealmPost.mock.invocationCallOrder[0])
     .toBeLessThan(mockRealmEval.mock.invocationCallOrder[1]);
   // Stripping made no hole in the content script: it kept its own copy of the source, so nothing
   // has to ask the background for it (`GetWrappedCode` stays a fast-path fallback).

@@ -218,24 +218,43 @@ export async function injectScripts(data, info, isXml) {
   injectedRealms = createNullObj();
   setPrototypeOf(bridge.setCache(data[CACHE]), null);
   bridge.setPathMaps(createNullObj());
+  /** The page realm setup, started but not waited for until a page script actually needs it. */
+  let pageReady;
   if (isXml || data[FORCE_CONTENT]) {
     pageInjectable = false;
   } else if (pageSandbox) {
-    // Started earlier for `Expose`: scripts must not be triaged before the page realm answers.
-    await pageSandbox;
+    // Started earlier for `Expose`: a page script must not be triaged before it answers.
+    pageReady = pageSandbox;
   } else if (data[PAGE] && pageInjectable == null) {
-    // A host-backed page realm answers a task later, and nothing may be injected before it does.
-    const handshake = injectPageSandbox(data);
-    if (handshake) await handshake;
+    pageReady = injectPageSandbox(data);
   }
   // A content-realm script runs in the host's isolated world when the document has one, and that
   // world has to exist before the first of them is triaged into it.
   realmMode = data[SCRIPTS].length && realmSupported() && await injectRealmSandbox();
-  const toContent = [];
+  /* A page script is run by the host, and `ExecuteScript` reaches the renderer only once the
+   * document's main thread is free — on a fast page that is after `load` (measured: an answer
+   * 424 ms behind a 400 ms busy loop). A content script needs nothing from that world, so it is
+   * triaged and handed over first: a `document-start` script must not wait for another realm's
+   * work, and the realm it does use answers within a few milliseconds. */
+  const deferred = [];
   for (const scr of data[SCRIPTS]) {
+    if (!pageInjectable && scr[INJECT_INTO] !== CONTENT) deferred.push(scr);
+    else triageScript(scr);
+  }
+  tardyQueue = createNullObj();
+  if (deferred.length && contLists) await injectAll('start');
+  if (pageReady) await pageReady;
+  // The page realm's handshake replaced `bridge.post` with its own channel: the relay has to sit on
+  // top of the new one, or every later content script would be sent to the page world.
+  if (contLists) setupContentInvoker();
+  for (const scr of deferred) {
     // Triage is what puts a script into a realm, so it runs either way; with the host's world the
     // code never goes through `executeScript`, so the background is not asked to run anything.
-    if (triageScript(scr) === CONTENT && !realmMode) {
+    triageScript(scr);
+  }
+  const toContent = [];
+  for (const scr of data[SCRIPTS]) {
+    if (scr[INJECT_INTO] === CONTENT && !realmMode) {
       safePush(toContent, [scr.id, scr.key.data]);
     }
   }
@@ -438,15 +457,15 @@ function inject(item, iframeCb, toRealm) {
 }
 
 /** @param {VMScriptRunAt} runAt */
-function injectAll(runAt) {
-  if (contLists && !invokeContent) {
+async function injectAll(runAt) {
+  if (contLists) {
+    // Idempotent: it re-wraps a channel the page realm replaced, so every stage calls it.
     setupContentInvoker();
   }
-  let res;
   for (let inPage = 1; inPage >= 0; inPage--) {
     if (!inPage && realmPost) {
       // Content-realm scripts live in the host's world, which also needs their code handed over.
-      res = realmAll(runAt) || res;
+      await realmAll(runAt);
       continue;
     }
     const realm = inPage ? PAGE : CONTENT;
@@ -461,10 +480,13 @@ function injectAll(runAt) {
         if (!grant.length) bridge.grantless[realm] = 1;
       }
       if (!inPage) nextTask()::then(() => tardyQueueCheck(items));
-      else if (!IS_FIREFOX) res = injectPageList(runAt);
+      /* A stage is handed over in its entirety before the next one starts: the code of each script
+       * runs in another task (the page realm is the host's, the content realm is a world of its
+       * own), so lists of two stages left unattended would reach their scripts in whatever order
+       * the answers happened to arrive — a `document-start` script after a `document-idle` one. */
+      else if (!IS_FIREFOX) await injectPageList(runAt);
     }
   }
-  return res;
 }
 
 async function injectPageList(runAt) {
@@ -500,11 +522,14 @@ async function realmAll(runAt) {
   if (!fresh?.length) return;
   for (const scr of fresh) delivered[scr.id] = 1;
   if (!await ensureRealmMode(fresh)) return fallbackToPage(fresh);
-  bridge.post('ScriptData', {
+  const payload = {
     items: fresh.map(withoutSource),
     info: injectedInfo[CONTENT],
     logCapture: isLogCapture(),
-  }, CONTENT);
+  };
+  /* The world's own channel, not `bridge.post`: the page realm's channel is installed by its
+   * handshake and may not exist yet, and this delivery must not wait for it. */
+  (realmPost || bridge.post)('ScriptData', payload);
   injectedInfo[CONTENT] = false; // must be a sendable value to have own prop in the receiver
   injectedRealms[CONTENT] = true;
   for (const { id, meta: { grant } } of fresh) {
@@ -622,13 +647,34 @@ async function realmLater() {
   await realmAll('idle');
 }
 
+/**
+ * Relays this world's messages: to the content realm for a content script, to the page otherwise.
+ *
+ * Installed more than once on purpose. A page-realm handshake puts a channel of its own over
+ * `bridge.post` (`handshaker` in `injectPageSandbox`), and a wrapper installed before that would be
+ * left underneath it: a message meant for the content realm would then travel to the page world,
+ * where the setter for the script's key never fires and the script silently does not run at all.
+ */
+let contentPostWrapper;
+/** The channel the current wrapper was installed over. */
+let contentPostBase;
+
 function setupContentInvoker() {
   // With a host realm the content scripts live there, and this world only relays their messages.
-  invokeContent = realmPost || VMInitInjection(IS_FIREFOX)(bridge.onHandle, logging);
-  const postViaBridge = bridge.post;
-  bridge.setPost((cmd, params, realm, node) => {
-    (realm === CONTENT ? invokeContent : postViaBridge)(cmd, params, undefined, node);
-  });
+  if (!invokeContent) {
+    invokeContent = realmPost || VMInitInjection(IS_FIREFOX)(bridge.onHandle, logging);
+  }
+  /* Before the page realm answers there is no channel to the page at all, and a wrapper installed
+   * then would hold nothing to forward a page message to. The content realm is reached through
+   * `realmPost` directly until that channel exists (see `realmAll`), and the wrapper goes on top of
+   * the first real channel — whichever way round the two realms happen to arrive. */
+  const base = bridge.post;
+  if (typeof base !== 'function' || base === contentPostWrapper) return;
+  contentPostBase = base;
+  contentPostWrapper = (cmd, params, realm, node) => {
+    (realm === CONTENT ? invokeContent : contentPostBase)(cmd, params, undefined, node);
+  };
+  bridge.setPost(contentPostWrapper);
 }
 
 /**

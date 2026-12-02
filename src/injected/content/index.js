@@ -15,6 +15,45 @@ import { Run, finish } from './cmd-run';
 // there first would be able to run code in it: this has to run before anything else in the document.
 const hasHostRealm = realmInit();
 
+/**
+ * Keeps the background worker from being stopped while this page is open.
+ *
+ * A worker that has to start answers `GetInjected` a tenth of a second late, which is the whole
+ * reason a `document-start` script runs after the page's own code; a page that says something every
+ * 20 s keeps it up (a browser stops it after ~30 s of silence). Only the top document: every frame
+ * would otherwise hold a port of its own, with nothing to show for it.
+ */
+if (__.MV3 && window === top) keepWorkerAwake();
+
+function keepWorkerAwake() {
+  /** @type {?chrome.runtime.Port} */
+  let port;
+  const reconnect = () => {
+    try {
+      port = chrome.runtime.connect({ name: 'lb-keepalive' });
+    } catch {
+      port = null; // the extension is being reloaded or is gone
+      return;
+    }
+    port.onMessage.addListener(() => {});
+    port.onDisconnect.addListener(() => {
+      port = null;
+      // A worker that was stopped drops every port; the next tick connects again.
+    });
+  };
+  const tick = () => {
+    if (!port) reconnect();
+    try {
+      port?.postMessage(1);
+    } catch {
+      port = null;
+    }
+  };
+  reconnect();
+  setInterval(tick, 20000);
+}
+
+
 // Make sure to call obj::method() in code that may run after CONTENT userscripts
 async function init() {
   const isXml = document instanceof XMLDocument;
