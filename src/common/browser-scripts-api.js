@@ -21,8 +21,15 @@ export const extensionDetailsUrl = !__.MV3 ? ''
  * paths stay behind `userScripts`.
  */
 export const userScriptsAPI = __.MV3 ? chrome.userScripts : null;
-/** Whether a script's code can still be pushed into a page's content realm as a string. */
-export const canInjectContentAPI = !__.MV3 || !!userScriptsAPI;
+/**
+ * Whether a script's code can still be pushed into a document's content realm as a string.
+ *
+ * The object is there as soon as the manifest asks for `userScripts`, but every call throws until
+ * the user turns on "Allow User Scripts", so `!!userScriptsAPI` answers the wrong question. This
+ * starts out `false` on MV3 (MV2 has `tabs.executeScript` and needs no such API) and is only turned
+ * on once {@link probeUserScripts} has seen the API answer.
+ */
+export let canInjectContentAPI = !__.MV3;
 
 /**
  * Whether the host gave the document an isolated world of its own (`lb-realm`), where a content
@@ -41,14 +48,22 @@ export const setContentRealm = val => (canInjectContentRealm = !!val);
 /** The injector content script: `injected-web.js` sets up the realm bridge, `injected.js` starts
  * injection and runs the content-realm part. Both run in the same isolated world, after which the
  * page realm is set up from a script element. */
-const INJECTOR = {
+const INJECTOR_FILES = {
   id: INJECTED_API_ID,
   runAt: 'document_start',
   allFrames: true,
   matches: ['<all_urls>'],
-  // `scripting.registerContentScripts` takes plain file paths; the `{ file }` objects belong to
-  // `userScripts.register`, and handing them to the former is rejected outright.
+  // `scripting.registerContentScripts` takes plain file paths.
   js: ['injected-web.js', 'injected.js'],
+};
+/**
+ * The same injector for `chrome.userScripts.register`, which takes `{ file }` objects instead of the
+ * plain paths `chrome.scripting` wants. Each API rejects the other's shape outright, so the two
+ * configurations cannot be one object.
+ */
+const INJECTOR_USER_SCRIPTS = {
+  ...INJECTOR_FILES,
+  js: INJECTOR_FILES.js.map(file => ({ file })),
 };
 /** The CSP used for the user script world in Chrome, which needs `unsafe-eval` to run code. */
 const INJECTED_WORLD_CSP = "script-src 'self' 'unsafe-inline' 'unsafe-eval';"
@@ -99,7 +114,9 @@ export const executeScript = !__.MV3
     [RUN_AT]: runAt,
   }))[0]
   : async (tabId, code, runAt, frameId) => {
-    if (userScriptsAPI) {
+    // The API object is not proof that a code string can be compiled: ask the probe, which is one
+    // cached call for the worker's whole life.
+    if (await probeUserScripts()) {
       return (await userScriptsAPI.execute({
         js: [{ code }],
         injectImmediately: runAt === 'document_start' || !!runAt,
@@ -117,33 +134,78 @@ export const executeScript = !__.MV3
   };
 
 /**
+ * Whether `chrome.userScripts` really works, not merely whether the object is defined.
+ *
+ * `getScripts` is the cheapest call that fails on exactly the state the user controls ("Allow User
+ * Scripts"), so an answered call is the only proof that a code string can be registered and run.
+ * One cached answer serves the worker's whole life; only an install asks again.
+ * @return {Promise<boolean>}
+ */
+let userScriptsProbe;
+const probeUserScripts = () => {
+  if (!userScriptsProbe) {
+    userScriptsProbe = (async () => {
+      if (!__.MV3) return false;
+      const api = userScriptsAPI;
+      if (!api?.getScripts) return false;
+      let works = false;
+      try {
+        await api.getScripts({ ids: [INJECTED_API_ID] });
+        works = true;
+      } catch (err) {
+        console.warn('chrome.userScripts is present but not usable:', err?.message || err);
+      }
+      canInjectContentAPI = works;
+      return works;
+    })();
+  }
+  return userScriptsProbe;
+};
+
+/** What to tell the user when the toggle is the only thing left that can make injection work. */
+const userScriptsHint = () => (
+  +navigator.userAgent.match(/chrom\D+(\d{3,})/i)?.[1] >= 138
+    ? i18n('userScriptsPermissionNote')
+    : i18n('userScriptsPermissionNoteOld')
+);
+
+/**
  * Registers the injector, which every page needs before a script can be injected.
  * Nothing to do for MV2: its content scripts are declared in the manifest.
  * @return {Promise<string | void>} an error message when the injector could not be registered
  */
 export const registerInjector = async (isInstall) => {
   if (!__.MV3) return;
-  try {
-    if (userScriptsAPI) await registerInjectorInUserScripts(isInstall);
-    else await registerInjectorInScripting(isInstall);
-  } catch (err) {
-    if (!userScriptsAPI && !/userScripts/.test(err.message)) {
-      // A real failure of the scripting path: worth seeing as it is.
-      if (isInstall) console.error(err);
-      return err;
+  // An install can follow the user turning the toggle on, so that answer is the one worth re-asking.
+  if (isInstall) userScriptsProbe = null;
+  const userScriptsWorks = await probeUserScripts();
+  let userScriptsError;
+  if (userScriptsWorks) {
+    try {
+      await registerInjectorInUserScripts(isInstall);
+      return;
+    } catch (err) {
+      // The API answered the probe and then refused the injector: the other path is still worth a try.
+      userScriptsError = err;
     }
-    // eslint-disable-next-line no-ex-assign
-    err = +navigator.userAgent.match(/chrom\D+(\d{3,})/i)?.[1] >= 138
-      ? i18n('userScriptsPermissionNote')
-      : i18n('userScriptsPermissionNoteOld');
-    if (isInstall) console.error(err);
+  }
+  try {
+    await registerInjectorInScripting(isInstall);
+  } catch (err) {
+    // Each path reports its own failure: a `chrome.scripting` error must not be dressed up as the
+    // toggle hint, which would send the user looking for a setting that has nothing to do with it.
+    if (isInstall) console.error(userScriptsError, err);
+    if (!chrome.scripting?.registerContentScripts) {
+      // Nothing else can inject anything, so the toggle is the one thing the user can fix.
+      return userScriptsHint();
+    }
     return err;
   }
 };
 
 async function registerInjectorInUserScripts(isInstall) {
   const api = userScriptsAPI;
-  if (!api) throw new Error(i18n('userScriptsPermissionNote'));
+  if (!api) throw new Error('chrome.userScripts is not available');
   if (isInstall
     || !(await api.getScripts({ ids: [INJECTED_API_ID] }))[0]?.js[0].file
   ) await Promise.all([
@@ -151,7 +213,7 @@ async function registerInjectorInUserScripts(isInstall) {
       csp: INJECTED_WORLD_CSP,
       messaging: true,
     }),
-    api.unregister().then(() => api.register([INJECTOR])),
+    api.unregister().then(() => api.register([INJECTOR_USER_SCRIPTS])),
   ]);
 }
 
@@ -162,11 +224,13 @@ async function registerInjectorInUserScripts(isInstall) {
  */
 async function registerInjectorInScripting(isInstall) {
   const api = chrome.scripting;
-  if (!api?.registerContentScripts) throw new Error(i18n('userScriptsPermissionNote'));
-  const [registered] = await api.getRegisteredContentScripts({ ids: [INJECTOR.id] });
+  if (!api?.registerContentScripts) {
+    throw new Error('chrome.scripting.registerContentScripts is not available');
+  }
+  const [registered] = await api.getRegisteredContentScripts({ ids: [INJECTOR_FILES.id] });
   if (registered) return;
   try {
-    await api.registerContentScripts([{ ...INJECTOR, persistAcrossSessions: true }]);
+    await api.registerContentScripts([{ ...INJECTOR_FILES, persistAcrossSessions: true }]);
   } catch (err) {
     // A service worker can start twice in a row, and the loser of that race is harmless.
     if (isInstall || !/Duplicate script ID/.test(err.message)) throw err;
