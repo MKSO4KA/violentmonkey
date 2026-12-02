@@ -34,18 +34,54 @@ let current = null;
 
 /** Where an approved connection is remembered, so a browser restart does not ask again. */
 const S_MCP = 'mcp';
+/** Attempts one round makes while the bridge of this browser may still be starting. */
+const RESTORE_ATTEMPTS = 10;
+const RESTORE_INTERVAL = 1000;
+/**
+ * Minutes to wait before the next round when the bridge is not there at all. The worker wakes
+ * long after the browser may have given up, so it cannot count on being alive for one long try:
+ * it leaves an alarm behind and tries again when that alarm wakes it.
+ */
+const RESTORE_LADDER = [1, 5, 15, 60];
+const RESTORE_ALARM = 'mcp-restore';
 
 /** Whether this worker already looked for a remembered connection. */
 let restoreTried = false;
 
+/** The one place the saved pairing is read. */
+async function readSavedConnection() {
+  try {
+    const { [S_MCP]: saved } = await chrome.storage.local.get(S_MCP);
+    return saved?.port > 0 && saved.token ? saved : null;
+  } catch {
+    return null; // an unreadable record simply means there is nothing to restore
+  }
+}
+
+/** The one place the saved pairing is written. */
 async function rememberConnection(record) {
   try {
     await chrome.storage.local.set({ [S_MCP]: record });
   } catch { /* a lost pairing is not worth breaking the connection over */ }
 }
 
+/** The one place the saved pairing is dropped. A pairing nobody saved has nothing to retry. */
 function forgetConnection() {
+  restoreTried = true;
+  stopRestoreAlarm();
   chrome.storage.local.remove(S_MCP).catch(() => {});
+}
+
+/** The alarm name carries the step, so the ladder needs no state that a dead worker would lose. */
+function scheduleRestoreAlarm(step) {
+  const minutes = RESTORE_LADDER[step];
+  if (minutes) chrome.alarms.create(`${RESTORE_ALARM}:${step}`, { delayInMinutes: minutes });
+}
+
+function stopRestoreAlarm() {
+  for (let step = 0; step < RESTORE_LADDER.length; step++) {
+    chrome.alarms.clear(`${RESTORE_ALARM}:${step}`);
+  }
 }
 
 /** Whether an agent may read this tab: the server is up and the user granted the tab */
@@ -194,6 +230,8 @@ function connect({ port, token }) {
   registerTools(client);
   client.on('status', (s) => {
     status = s;
+    // Nothing left to retry once a bridge answers, whichever way the pairing was started.
+    if (s === 'open') stopRestoreAlarm();
     notifyState();
     // Observe pages from the moment a connection is attempted so a blip doesn't lose data
     setActive(s === 'open' || s === 'connecting');
@@ -209,26 +247,52 @@ function connect({ port, token }) {
 /**
  * Connects to the bridge an earlier session approved. The token is remembered on the extension's
  * own disk, so the browser restarting does not turn into another confirmation prompt.
+ *
+ * One round is a few immediate attempts: the service worker can wake before the bridge of this
+ * browser is listening. When even those fail, the round leaves an alarm behind, so the worker
+ * wakes up later (the browser, not the worker, owns the clock here) and runs another round.
+ * @param {number} [ladderStep] - which delay of `RESTORE_LADDER` to use for the next round.
  */
-async function restoreSavedConnection() {
+async function restoreSavedConnection(ladderStep = 0) {
   if (restoreTried) return;
   restoreTried = true;
-  let saved;
-  try {
-    ({ [S_MCP]: saved } = await chrome.storage.local.get(S_MCP));
-  } catch {
-    return; /* an unreadable record simply means there is nothing to restore */
+  const saved = await readSavedConnection();
+  if (!saved) return stopRestoreAlarm();
+  /* An approval on screen is the user's decision to make, and a bridge that already answers must
+   * not be replaced by a remembered one. A `closed` or `connecting` status is exactly the case a
+   * round is for: the previous attempts failed and only a new socket can tell whether it is up. */
+  if (pending || status === 'open') return;
+  /* Each attempt closes the previous client and opens a new socket, so a failure really is
+   * followed by another try instead of the client's own backlog of one socket. */
+  for (let attempt = 0; attempt < RESTORE_ATTEMPTS && status !== 'open'; attempt++) {
+    if (attempt) await new Promise(resolve => setTimeout(resolve, RESTORE_INTERVAL));
+    if (status !== 'open') connect(saved);
   }
-  if (!(saved?.port > 0 && saved.token) || status !== 'idle') return;
-  /* The bridge this browser runs may start after this worker wakes, so a first attempt can fail
-   * for no reason at all: keep trying for a moment before giving up on the remembered pairing. */
-  for (let attempt = 0; attempt < 10 && status !== 'open'; attempt++) {
-    if (attempt) await new Promise(resolve => setTimeout(resolve, 1000));
-    if (status === 'idle' || status === 'closed') connect(saved);
-  }
+  if (status === 'open') stopRestoreAlarm();
+  else scheduleRestoreAlarm(ladderStep);
 }
 
-restoreSavedConnection();
+/**
+ * A worker that woke later than the bridge needs a fresh round: the one it ran at import was
+ * spent long before the browser was ready to talk. The ladder starts over, since this is a
+ * different moment of the same day and not a failed attempt.
+ */
+function dueToWakeUp() {
+  restoreTried = false;
+  restoreSavedConnection();
+}
+
+chrome.runtime.onStartup.addListener(dueToWakeUp);
+chrome.runtime.onInstalled.addListener(dueToWakeUp);
+chrome.alarms.onAlarm.addListener(({ name }) => {
+  if (!name.startsWith(RESTORE_ALARM)) return;
+  // The name of the alarm we woke from says how far the ladder has climbed.
+  const step = +name.slice(RESTORE_ALARM.length + 1) || 0;
+  restoreTried = false;
+  restoreSavedConnection(step + 1);
+});
+
+restoreSavedConnection().catch(() => {});
 
 function getAliveScript(id) {
   const script = getScriptById(id);

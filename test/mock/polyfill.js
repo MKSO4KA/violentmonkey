@@ -23,6 +23,18 @@ global.browser = {
       options_ui: {},
     }),
     getPlatformInfo: async () => ({}),
+    onStartup: { addListener: () => {} },
+    onInstalled: { addListener: () => {} },
+  },
+  // Both are only created and cleared here; a test replaces them when the wake-up matters.
+  alarms: {
+    create() {
+      return Promise.resolve();
+    },
+    clear() {
+      return Promise.resolve();
+    },
+    onAlarm: { addListener: () => {} },
   },
   tabs: {
     onRemoved: { addListener: () => {} },
