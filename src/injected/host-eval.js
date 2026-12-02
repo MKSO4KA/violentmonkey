@@ -141,7 +141,10 @@ export function realmEval(code) {
     window::on(REALM_DENIED, onDenied, true);
     window::fire(new SafeCustomEvent(REALM_REQUEST, {
       __proto__: null,
-      // `auth` is the token of this document; without it the world does not run anything.
+      // `auth` is the token of this document; without it the world does not run anything. It never
+      // reaches a page script: the world's own listener is installed before the document has any
+      // script of its own and seals the event (`stopImmediatePropagation`), so listeners that the
+      // page adds later — at any `@run-at` — do not run for it.
       detail: { __proto__: null, token, code, auth: realmToken },
     }));
   });
