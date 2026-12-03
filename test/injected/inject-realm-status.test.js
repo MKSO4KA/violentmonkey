@@ -9,6 +9,8 @@ const mockSendCmd = jest.fn();
 const mockPost = jest.fn();
 /** The world's own channel: what a content-realm bucket is delivered through. */
 const mockRealmPost = jest.fn();
+/** The page realm's channel: the page sandbox handshake installs one of its own over `bridge.post`. */
+const mockPagePost = jest.fn();
 /** Stands for `__CODE` of `@/common/consts`: the injected bundle gets it through `@/injected/util`. */
 const mockCode = Symbol('code');
 
@@ -18,18 +20,22 @@ jest.mock('@/injected/host-eval', () => ({
   realmSupported: () => true,
   realmEval: code => mockRealmEval(code),
 }));
-jest.mock('@/injected/content/bridge', () => ({
-  addHandlers: () => {},
-  grantless: {},
-  ids: {},
-  injectInto: 'content',
-  onScripts: [],
-  pathMaps: {},
-  post: (...args) => mockPost(...args),
-  setCache: () => ({}),
-  setPathMaps: () => {},
-  setPost: () => {},
-}));
+jest.mock('@/injected/content/bridge', () => {
+  const bridge = {
+    addHandlers: () => {},
+    grantless: {},
+    ids: {},
+    injectInto: 'content',
+    onScripts: [],
+    pathMaps: {},
+    post: (...args) => mockPagePost(...args),
+    setCache: () => ({}),
+    setPathMaps: () => {},
+    // A real `setPost` replaces the channel, which is exactly what the page handshake does.
+    setPost: fn => { bridge.post = fn; },
+  };
+  return bridge;
+});
 jest.mock('@/injected/content/gm-api-content', () => ({ sendSetPopup: () => {} }));
 jest.mock('@/injected/content/logs', () => ({ isLogCapture: () => false }));
 jest.mock('@/injected/content/mcp', () => ({ restoreMcp: () => {} }));
@@ -169,4 +175,26 @@ test('the world is given the script data without its source, and the code afterw
   // Stripping made no hole in the content script: it kept its own copy of the source, so nothing
   // has to ask the background for it (`GetWrappedCode` stays a fast-path fallback).
   expect(mockSendCmd).not.toHaveBeenCalledWith('GetWrappedCode', expect.anything());
+});
+
+/**
+ * The bug this guards: the relay was installed once, over whatever channel existed at that moment.
+ * A page sandbox handshake then put a channel of its own over `bridge.post`, so every later content
+ * script was delivered into the page world — where the setter for its key never fires, the script
+ * silently does not run, and neither `Run` nor `ScriptLog` comes back (measured on the stand:
+ * statuses stayed `pending` and the tab's log was empty).
+ */
+test('a page channel installed after the relay does not take the content messages', async () => {
+  answers = [null, null, null, null, null];
+  await injectScripts(injection([makeScript({ unwrap: false })]), { gmi: {} }, false);
+  const before = scriptDataCalls().length;
+  // What `handshaker` in `injectPageSandbox` does once the page realm answers.
+  const pageChannel = jest.fn();
+  bridge.setPost(pageChannel);
+  await injectScripts(injection([makeScript({ unwrap: false, id: 8 })]), { gmi: {} }, false);
+  const later = scriptDataCalls().slice(before);
+  expect(later).toHaveLength(1);
+  expect(later[0][1].items[0].id).toBe(8);
+  // Nothing for a content script may travel to the page realm.
+  expect(pageChannel.mock.calls.filter(([cmd]) => cmd === 'ScriptData')).toEqual([]);
 });
