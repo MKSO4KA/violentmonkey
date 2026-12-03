@@ -99,30 +99,19 @@ export function reserveLoad(tabId) {
  * A top-level document started loading in this tab.
  * @param {number} tabId
  * @param {string} [url] - the document's URL
- * @param {boolean} [capturing] - whether this document was injected with log capture on
  * @returns {string} the id of the new load
  */
-export function startLoad(tabId, url, capturing) {
+export function startLoad(tabId, url) {
   const st = getState(tabId);
   const pending = st.pendingLoadId;
   st.loadId = pending && Date.now() - st.pendingLoadAt < LOAD_ID_TTL ? pending : newLoadId();
   st.url = url;
-  st.capturing = !!capturing;
   st.pendingLoadId = null;
   st.frames.clear();
   st.logs.length = 0;
   st.logBytes = 0;
   st.dropped = 0;
   return st.loadId;
-}
-
-/**
- * Whether the tab's current document was injected with log capture on, i.e. whether it
- * was loaded after the grant. Shown in the dashboard so the user knows a reload is due.
- * @param {number} tabId
- */
-export function isCapturing(tabId) {
-  return !!states.get(tabId)?.capturing;
 }
 
 /**

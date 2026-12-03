@@ -64,13 +64,13 @@ beforeEach(() => {
     id,
     url: id === 8 ? 'https://example.com/not-allowed' : 'https://example.com/',
   })));
+  browser.tabs.reload = jest.fn(async () => {});
   browser.tabs.sendMessage = jest.fn(async (tabId, { data: { id, token: t, args } }) => {
     commands.McpReturn({ id, callId: args.callId, token: t, json: JSON.stringify(args.params) }, sender);
     return true;
   });
   requestMcpConnection('https://example.com/?port=5678&token=test');
   commands.McpApprove();
-  commands.McpGrantTab(7);
   mcp = startDocument(7, 0);
   ({ token } = mcp);
   commands.McpRegister({ id: 1, token, handlers: [sum] }, sender);
@@ -133,25 +133,46 @@ test('MV3 keeps the worker alive while a new call is pending', async () => {
   expect(keepAlive).toHaveBeenCalledWith(expect.any(Promise));
 });
 
-test('authorization gates calls and reads, and revocation clears results', async () => {
-  await expect(tools.script_call({ tabId: 8, scriptId: 1, handler: 'sum' })).rejects.toMatchObject({ code: 403 });
+test('a tab needs no permission while the bridge is open, and none exists after it closes', async () => {
+  // Tab 8 is a page nobody ever approved: approving is not a thing anymore, so it answers too
+  expect((await tools.script_results({ tabId: 8 })).entries).toEqual([]);
+  expect((await tools.script_results({ tabId: 9 })).entries).toEqual([]);
   await call({});
-  commands.McpRevokeTab(7);
+  expect((await tools.script_results({ tabId: 7 })).entries).toHaveLength(1);
+
+  // With the bridge closed there is no agent, so a call is refused instead of answered
+  commands.McpDisconnect();
   await expect(tools.script_results({ tabId: 7 })).rejects.toMatchObject({ code: 403 });
-  expect(() => commands.McpReport({ id: 1, token, json: '1' }, sender)).toThrow(/not authorized/);
-  expect(() => commands.McpRegister({ id: 1, token, handlers: [sum] }, sender)).toThrow(/not authorized/);
-  commands.McpGrantTab(7);
-  expect((await tools.script_results({ tabId: 7 })).entries).toEqual([]);
+  expect(() => commands.McpReport({ id: 1, token, json: '1' }, sender)).toThrow(/not connected/);
+  expect(() => commands.McpRegister({ id: 1, token, handlers: [sum] }, sender)).toThrow(/not connected/);
 });
 
-test('a tab showing a page the user allowed inherits the grant', async () => {
-  // The durable URL is remembered in the background, a couple of microtasks after the tick
-  await new Promise(resolve => setTimeout(resolve, 0));
-  // Tab 7 was granted and its page is remembered; tab 9 shows that same page, so it is allowed
-  // without another tick. Tab 8 shows another page and stays refused.
-  expect((await tools.script_results({ tabId: 7 })).entries).toEqual([]);
-  expect((await tools.script_results({ tabId: 9 })).entries).toEqual([]);
-  await expect(tools.script_results({ tabId: 8 })).rejects.toMatchObject({ code: 403 });
+test('the tab list is not a tool anymore', () => {
+  // An agent reads tabs from the browser it drives (`list_tabs`), never from the extension
+  expect(tools.tabs_list).toBeUndefined();
+});
+
+test("a call naming a page is resolved to the tab showing it", async () => {
+  // The host numbers tabs its own way and knows only the page, so `tabUrl` is what it sends
+  expect(await tools.tab_scripts({ tabUrl: 'https://example.com/not-allowed' }))
+  .toMatchObject({ url: 'https://example.com/not-allowed' });
+  expect((await tools.script_results({ tabUrl: 'https://example.com/' })).entries).toEqual([]);
+  await expect(tools.script_results({ tabUrl: 'https://example.com/nowhere' }))
+  .rejects.toMatchObject({ code: 404 });
+  await expect(tools.script_results({})).rejects.toMatchObject({ code: 400 });
+});
+
+test('two tabs on the same page answer as the first of them', async () => {
+  browser.tabs.query.mockResolvedValue([
+    { id: 7, url: 'https://example.com/' },
+    { id: 11, url: 'https://example.com/' },
+  ]);
+  const answer = await tools.tab_reload({ tabUrl: 'https://example.com/' });
+  expect(browser.tabs.reload).toHaveBeenCalledWith(7);
+  // Our own id is not echoed to a caller that speaks pages: it means nothing outside this browser
+  expect(answer).toMatchObject({ url: 'https://example.com/', tabUrl: 'https://example.com/' });
+  expect(answer).not.toHaveProperty('tabId');
+  expect(await tools.tab_reload({ tabId: 11 })).toMatchObject({ tabId: 11 });
 });
 
 test('a script whose body threw stops looking like a running one', async () => {
@@ -172,7 +193,7 @@ test('delivery failures complete the call instead of hanging', async () => {
   expect(result).toMatchObject({ status: 'failed', error: 'Receiving end does not exist' });
 });
 
-test('restored pages can be called and cannot revive revoked or inactive channels', async () => {
+test('restored pages can be called and cannot revive an inactive channel', async () => {
   const data = { sessionId: mcp.sessionId, pageId: mcp.pageId, scripts: [{ id: 1, handlers: [sum] }] };
   startDocument(7, 0);
   expect(() => commands.McpRestoreDocument(data, { ...sender, documentLifecycle: 'cached' }))
@@ -183,9 +204,11 @@ test('restored pages can be called and cannot revive revoked or inactive channel
   expect(result).toMatchObject({ status: 'completed', value: 'restored' });
   expect(() => commands.McpReport({ id: 1, token, json: '0' }, sender)).toThrow(/different document/);
 
-  commands.McpRevokeTab(7);
-  expect(() => commands.McpRestoreDocument(data, sender)).toThrow(/not authorized/);
-  commands.McpGrantTab(7);
+  // Closing the bridge takes the page's channel with it, and a new pairing starts from nothing
+  commands.McpDisconnect();
+  expect(() => commands.McpRestoreDocument(data, sender)).toThrow(/not connected/);
+  requestMcpConnection('https://example.com/?port=5678&token=test');
+  commands.McpApprove();
   startDocument(7, 0);
   expect(() => commands.McpRestoreDocument(data, sender)).toThrow(/authorization changed/);
 });
