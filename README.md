@@ -63,3 +63,15 @@ See [RELEASE](RELEASE.md) for the release flow.
 
 - [Violentmonkey for Opera Presto](https://github.com/violentmonkey/violentmonkey-oex)
 - [Violentmonkey for Maxthon](https://github.com/violentmonkey/violentmonkey-mx)
+
+## Meta keys this fork does not support
+
+`@noinactiveframes` is accepted by the metablock parser and then ignored: nothing in this fork reads
+it. Tampermonkey's meaning is "do not run in a frame that is not active", and a document has no way
+to ask whether *its own* frame is visible — `document.visibilityState` reports the top page, and the
+frame element itself lives in the parent, which is another origin more often than not. Ignoring the
+key is therefore the deliberate choice; a script that relies on it runs in every frame that its
+`@match`/`@include` cover, which is what Violentmonkey upstream does as well.
+
+The one related key that *is* implemented is `@noframes`: its `custom.noframes` flag is passed to
+the content script, so such a script runs in the top document only.
