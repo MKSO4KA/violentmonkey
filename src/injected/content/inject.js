@@ -500,9 +500,14 @@ async function injectPageList(runAt) {
       if (!scr.meta.unwrap) bridge.post('Plant', scr.key);
       // A host-backed page realm answers a task later, so the code is only there afterwards:
       // `@unwrap` must not tell the page to run a script it has not received yet.
-      await inject(scr);
+      const error = await inject(scr);
       scr.code = '';
-      if (scr.meta.unwrap) Run(scr.id);
+      if (error) {
+        // The page realm answered with a failure in the script itself: report the run and the
+        // reason, or the record stays `injected` for as long as the document lives.
+        Run(scr.id);
+        reportFailure(scr, error);
+      } else if (scr.meta.unwrap) Run(scr.id);
     }
   }
 }
@@ -581,8 +586,11 @@ async function fallbackToPage(items) {
     }
     scr.code = '';
     tardyQueueCheck([scr]);
-    await inject({ code, displayName: scr.displayName }, null, false);
-    if (scr.meta.unwrap) Run(scr.id);
+    const error = await inject({ code, displayName: scr.displayName }, null, false);
+    if (error) {
+      Run(scr.id);
+      reportFailure(scr, error);
+    } else if (scr.meta.unwrap) Run(scr.id);
   }
 }
 

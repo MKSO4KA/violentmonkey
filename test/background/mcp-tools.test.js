@@ -5,6 +5,9 @@ import { commands } from '@/background/utils/init';
 import { getScriptById, parseScript } from '@/background/utils/db';
 import { requestMcpConnection } from '@/background/utils/mcp';
 import { startDocument } from '@/background/utils/mcp-execution';
+import { recordScripts, startLoad } from '@/background/utils/mcp-observe';
+import { RUN_AT } from '@/common/safe-globals-shared';
+import { __CODE } from '@/common/consts';
 
 jest.mock('@violentmonkey/mcp-client', () => ({
   createClient: jest.fn(),
@@ -50,7 +53,12 @@ beforeEach(() => {
     connect: () => onStatus('open'),
     close: () => onStatus('closed'),
   });
-  browser.tabs.get = jest.fn(async id => ({ id, url: 'https://example.com/' }));
+  // Tab 8 stands for a page the user never allowed, so it must be refused even though the granted
+  // page below lives on the same site. Every other id is the allowed page.
+  browser.tabs.get = jest.fn(async id => ({
+    id,
+    url: id === 8 ? 'https://example.com/not-allowed' : 'https://example.com/',
+  }));
   browser.tabs.sendMessage = jest.fn(async (tabId, { data: { id, token: t, args } }) => {
     commands.McpReturn({ id, callId: args.callId, token: t, json: JSON.stringify(args.params) }, sender);
     return true;
@@ -129,6 +137,26 @@ test('authorization gates calls and reads, and revocation clears results', async
   expect(() => commands.McpRegister({ id: 1, token, handlers: [sum] }, sender)).toThrow(/not authorized/);
   commands.McpGrantTab(7);
   expect((await tools.script_results({ tabId: 7 })).entries).toEqual([]);
+});
+
+test('a tab showing a page the user allowed inherits the grant', async () => {
+  await Promise.resolve(); // let the grant of `beforeEach` remember its URL
+  // Tab 7 was granted and its page is remembered; tab 9 shows that same page, so it is allowed
+  // without another tick. Tab 8 shows another page and stays refused.
+  expect((await tools.script_results({ tabId: 7 })).entries).toEqual([]);
+  expect((await tools.script_results({ tabId: 9 })).entries).toEqual([]);
+  await expect(tools.script_results({ tabId: 8 })).rejects.toMatchObject({ code: 403 });
+});
+
+test('a script whose body threw stops looking like a running one', async () => {
+  // The document was injected and the record was created; then the world reported the throw.
+  startLoad(7, 'https://example.com/');
+  recordScripts(7, 0, [{ id: 1, meta: { name: 'temp' }, [RUN_AT]: 'idle', [__CODE]: ['x'], code: '' }]);
+  commands.ScriptError({ id: 1, error: 'boom' }, sender);
+  const { scripts } = await tools.tab_scripts({ tabId: 7 });
+  expect(scripts.find(s => s.id === 1)).toMatchObject({ status: 'failed', error: 'boom' });
+  const { entries } = await tools.script_logs({ tabId: 7 });
+  expect(entries.map(e => e.text)).toEqual(['the script failed: boom']);
 });
 
 test('delivery failures complete the call instead of hanging', async () => {

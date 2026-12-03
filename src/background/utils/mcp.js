@@ -8,14 +8,16 @@ import {
 } from './db';
 import broadcast from './broadcast';
 import { addOwnCommands, addPublicCommands } from './init';
-import { grantTab, hasGrant, listGrants, revokeTab } from './mcp-grants';
+import {
+  grantTab, grantedUrl, hasGrant, listGrants, listGrantedUrls, loadGrants, revokeTab,
+} from './mcp-grants';
 import {
   addReport, beginCall, clearExecution, dropExecutionTab, failCall, getHandlers, getResults,
   registerHandlers, restoreDocument, settleCall, unregisterHandlers,
 } from './mcp-execution';
 import {
   addLogs, clear as clearObserved, dropTab, getLogs, getScripts as getTabScripts,
-  isCapturing, reserveLoad, setActive,
+  isCapturing, markFailed, reserveLoad, setActive,
 } from './mcp-observe';
 import { aliveScripts, getDefaultCustom, parseMeta, removedScripts } from './script';
 import storage, { S_CODE } from './storage';
@@ -128,24 +130,52 @@ addOwnCommands({
       tabId: id,
       title: title || '',
       url: url || '',
-      granted: hasGrant(id),
+      // A tick the user set in an earlier session still counts: the permission is the page's,
+      // and losing it on every restart made the agent start from nothing each time
+      granted: hasGrant(id) || grantedUrl(url),
       capturing: isCapturing(id),
     }));
   },
   /** Only possible while an agent is connected, a grant is useless without one */
   McpGrantTab(tabId) {
     if (status !== 'open') return false;
+    // The session grant goes in at once: the settings page and the first document of the tab
+    // count on it being there when this call returns. The URL that makes it survive a restart is
+    // looked up in the background, where waiting costs nothing.
     grantTab(tabId);
+    getTab(tabId).then(tab => grantTab(tabId, getTabUrl(tab)));
     return true;
   },
   McpRevokeTab(tabId) {
     revokeTab(tabId);
+    getTab(tabId).then(tab => revokeTab(tabId, getTabUrl(tab)));
     dropTab(tabId);
     dropExecutionTab(tabId);
   },
 });
 
-/** Forgets every grant, since no agent can act on those tabs anymore */
+/**
+ * Grants the open tabs whose page the user allowed earlier. Runs when a connection is attempted,
+ * so capture and calls work from the first document rather than from the first `tabs_list`.
+ */
+async function adoptGrantedTabs() {
+  try {
+    await loadGrants();
+    const allowed = listGrantedUrls();
+    if (!allowed.length) return;
+    for (const tab of await browser.tabs.query({})) {
+      const url = getTabUrl(tab);
+      if (allowed.includes(url)) grantTab(tab.id, url);
+    }
+  } catch {
+    // A browser that refuses the query leaves the job to `tabs_list`
+  }
+}
+
+/**
+ * Forgets every session grant, since no agent can act on those tabs anymore. The pages the user
+ * ticked in the settings page stay allowed: that is their decision, not this connection's.
+ */
 function dropGrants() {
   for (const tabId of listGrants()) {
     revokeTab(tabId);
@@ -199,6 +229,19 @@ addPublicCommands({
     if (!isObserving(tabId)) return;
     addLogs(tabId, entries, dropped);
   },
+  /**
+   * A script whose body threw while it ran. `Run` was already sent before the call, so without this
+   * the record stays `injected` and an agent watching the tab has no way to tell a working script
+   * from a broken one.
+   */
+  ScriptError({ id, error }, src) {
+    const tabId = src?.tab?.id;
+    if (tabId == null) return;
+    if (!isObserving(tabId)) return;
+    const msg = `${error || 'the script threw'}`;
+    markFailed(tabId, src[kFrameId] || 0, +id, msg);
+    addLogs(tabId, [{ scriptId: +id, text: `the script failed: ${msg}` }]);
+  },
 });
 
 /** Called when the user navigates to the connect URL. */
@@ -221,6 +264,9 @@ function connect({ port, token }) {
   current = { port };
   // Remembered before the attempt: a bridge that is briefly down should still be retried later.
   rememberConnection({ port, token });
+  // The pages the user allowed in an earlier session become granted again the moment the agent is
+  // back: a restart must not turn one approval into a question the agent has to ask over and over.
+  adoptGrantedTabs();
   client = createClient({
     host: HOST,
     port,
@@ -393,10 +439,23 @@ function registerTools(c) {
 
   c.handle('tabs_list', async () => {
     const tabs = [];
+    // A page the user allowed in an earlier session answers here too, without asking again: the
+    // grant is the URL's, and the open tab of that URL inherits it for this session.
+    const allowed = listGrantedUrls();
+    if (allowed.length) {
+      for (const tab of await browser.tabs.query({})) {
+        const url = getTabUrl(tab);
+        if (allowed.includes(url)) {
+          grantTab(tab.id, url);
+          tabs.push({ tabId: tab.id, url, title: tab.title || '' });
+        }
+      }
+    }
     for (const tabId of listGrants()) {
+      if (tabs.some(t => t.tabId === tabId)) continue;
       const tab = await getTab(tabId);
       if (tab) tabs.push({ tabId, url: getTabUrl(tab), title: tab.title || '' });
-      else revokeTab(tabId); // the tab is gone, the grant died with it
+      else revokeTab(tabId); // the tab is gone, its session grant died with it
     }
     return { tabs };
   });
@@ -415,8 +474,8 @@ function registerTools(c) {
     return { tabId, url: getTabUrl(tab), loadId };
   });
 
-  c.handle('script_logs', ({ tabId, ...opts }) => {
-    requireGrant(tabId);
+  c.handle('script_logs', async ({ tabId, ...opts }) => {
+    await requireGrant(tabId);
     return getLogs(tabId, opts);
   });
 
@@ -440,14 +499,24 @@ async function getTab(tabId) {
   return browser.tabs.get(tabId).catch(() => null);
 }
 
-function requireGrant(tabId) {
-  if (!hasGrant(tabId)) {
-    throw new ToolCallError(ErrorCode.Denied, `Tab ${tabId} is not granted to the agent`);
+/**
+ * Whether the agent may act on this tab, waking a durable grant if the page is one the user
+ * allowed before. A call that arrives before the agent listed its tabs must not be refused just
+ * because the session set was rebuilt by a browser restart.
+ * @throws {ToolCallError} when the page was never allowed
+ */
+async function requireGrant(tabId) {
+  if (hasGrant(tabId)) return;
+  const url = getTabUrl(await getTab(tabId));
+  if (grantedUrl(url)) {
+    grantTab(tabId, url);
+    return;
   }
+  throw new ToolCallError(ErrorCode.Denied, `Tab ${tabId} is not granted to the agent`);
 }
 
 async function getGrantedTab(tabId) {
-  requireGrant(tabId);
+  await requireGrant(tabId);
   const tab = await getTab(tabId);
   if (!tab) throw new ToolCallError(ErrorCode.NotFound, `Tab ${tabId} not found`);
   return tab;

@@ -184,5 +184,10 @@ function onCodeSet(fn) {
     wrapper::fn(gm, logging.error);
   } catch (e) {
     logging.error(e);
+    /* `Run` above already told the background the script started, and a throwing body would leave
+     * that record `injected` for as long as the document lives: the popup keeps showing the script
+     * as running and an agent watching the tab never learns why nothing happened. The words go over
+     * the channel this world already uses for `Run`, so a page cannot forge them. */
+    bridge.post('ScriptError', { id: item.id, error: `${(e && e.message) || e}` });
   }
 }
