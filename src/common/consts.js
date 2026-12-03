@@ -6,6 +6,13 @@ export const INFERRED = 'inferred';
 export const HOMEPAGE_URL = 'homepageURL';
 export const SUPPORT_URL = 'supportURL';
 
+/**
+ * Starts the log entry that stands for a script whose body threw. The world reports it through the
+ * log channel, which a document already has, and the background turns the entry into a `failed`
+ * status: `Run` is sent before the body runs, so without this the record stays `injected` forever.
+ */
+export const SCRIPT_FAILED = 'the script failed: ';
+
 /** A relaxed check, see METABLOCK_RE description */
 export const USERSCRIPT_META_INTRO = '==UserScript==';
 /** A strictly valid metablock should start at the beginning of the line:

@@ -9,6 +9,7 @@ import './requests';
 import './tabs';
 import { addErrorStack, bindEvents, CONSOLE_METHODS } from '../util';
 import { safeConcat } from './util';
+import { SCRIPT_FAILED } from '../../common/consts';
 
 // Make sure to call safe::methods() in code that may run after userscripts
 
@@ -186,8 +187,9 @@ function onCodeSet(fn) {
     logging.error(e);
     /* `Run` above already told the background the script started, and a throwing body would leave
      * that record `injected` for as long as the document lives: the popup keeps showing the script
-     * as running and an agent watching the tab never learns why nothing happened. The words go over
-     * the channel this world already uses for `Run`, so a page cannot forge them. */
-    bridge.post('ScriptError', { id: item.id, error: `${(e && e.message) || e}` });
+     * as running and an agent watching the tab never learns why nothing happened. The log channel
+     * is the one this world already carries, and the background turns the entry into a `failed`
+     * status, so a failure needs no second protocol to get there. */
+    bridge.post('ScriptLog', { id: item.id, text: `${SCRIPT_FAILED}${(e && e.message) || e}` });
   }
 }

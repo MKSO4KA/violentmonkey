@@ -1,6 +1,7 @@
 import { ErrorCode, createClient, ToolCallError } from '@violentmonkey/mcp-client';
 import browser from '@/common/browser';
 import { i18n, keepAlive } from '@/common';
+import { SCRIPT_FAILED } from '@/common/consts';
 import { extensionOptionsPage } from '@/common/safe-globals';
 import { getScriptRunAt } from '@/common/script';
 import {
@@ -123,6 +124,7 @@ addOwnCommands({
   },
   /** Open tabs and whether the agent may act on them, for the settings page */
   async McpGetTabs() {
+    await loadGrants(); // a page allowed in an earlier session counts before this one reads it
     const tabs = await browser.tabs.query({});
     return tabs
     .filter(tab => injectableRe.test(getTabUrl(tab)))
@@ -143,12 +145,12 @@ addOwnCommands({
     // count on it being there when this call returns. The URL that makes it survive a restart is
     // looked up in the background, where waiting costs nothing.
     grantTab(tabId);
-    getTab(tabId).then(tab => grantTab(tabId, getTabUrl(tab)));
+    rememberGrantUrl(tabId);
     return true;
   },
   McpRevokeTab(tabId) {
     revokeTab(tabId);
-    getTab(tabId).then(tab => revokeTab(tabId, getTabUrl(tab)));
+    rememberGrantUrl(tabId, true);
     dropTab(tabId);
     dropExecutionTab(tabId);
   },
@@ -227,20 +229,14 @@ addPublicCommands({
     const tabId = src?.tab?.id;
     if (tabId == null || !entries?.length && !dropped) return;
     if (!isObserving(tabId)) return;
+    // A script whose body threw reports it as a log entry, and that entry is also the record of
+    // the failure: `Run` was sent before the body ran, so nothing else would move the status.
+    for (const entry of entries) {
+      if (entry.text?.startsWith(SCRIPT_FAILED)) {
+        markFailed(tabId, src[kFrameId] || 0, entry.scriptId, entry.text.slice(SCRIPT_FAILED.length));
+      }
+    }
     addLogs(tabId, entries, dropped);
-  },
-  /**
-   * A script whose body threw while it ran. `Run` was already sent before the call, so without this
-   * the record stays `injected` and an agent watching the tab has no way to tell a working script
-   * from a broken one.
-   */
-  ScriptError({ id, error }, src) {
-    const tabId = src?.tab?.id;
-    if (tabId == null) return;
-    if (!isObserving(tabId)) return;
-    const msg = `${error || 'the script threw'}`;
-    markFailed(tabId, src[kFrameId] || 0, +id, msg);
-    addLogs(tabId, [{ scriptId: +id, text: `the script failed: ${msg}` }]);
   },
 });
 
@@ -438,6 +434,9 @@ function registerTools(c) {
   });
 
   c.handle('tabs_list', async () => {
+    // The saved list is read from storage, so the answer must not race the read: a tab whose page
+    // the user allowed before would otherwise look ungranted until some later call warmed it up.
+    await loadGrants();
     const tabs = [];
     // A page the user allowed in an earlier session answers here too, without asking again: the
     // grant is the URL's, and the open tab of that URL inherits it for this session.
@@ -500,6 +499,35 @@ async function getTab(tabId) {
 }
 
 /**
+ * The open tab with this id, taken from the list of tabs.
+ *
+ * `tabs.get` is the obvious call, but a host may answer it without the URL of the page (WebView2
+ * does), and a grant is remembered by that URL. The list carries it, so the list is what is used
+ * wherever the page matters.
+ * @returns {Promise<?chrome.tabs.Tab>}
+ */
+async function findTab(tabId) {
+  try {
+    const tabs = await browser.tabs.query({});
+    return tabs.find(tab => tab.id === tabId) || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Remembers (or forgets) the page a grant belongs to, so it outlives the browser session.
+ * @param {number} tabId
+ * @param {boolean} [revoke] drop the durable grant instead of adding it
+ */
+async function rememberGrantUrl(tabId, revoke) {
+  const tab = await findTab(tabId);
+  const url = tab && getTabUrl(tab); // no tab list, no URL: the grant stays session-only
+  if (revoke) revokeTab(tabId, url);
+  else grantTab(tabId, url);
+}
+
+/**
  * Whether the agent may act on this tab, waking a durable grant if the page is one the user
  * allowed before. A call that arrives before the agent listed its tabs must not be refused just
  * because the session set was rebuilt by a browser restart.
@@ -507,8 +535,9 @@ async function getTab(tabId) {
  */
 async function requireGrant(tabId) {
   if (hasGrant(tabId)) return;
-  const url = getTabUrl(await getTab(tabId));
-  if (grantedUrl(url)) {
+  const tab = await findTab(tabId);
+  const url = tab && getTabUrl(tab);
+  if (url && grantedUrl(url)) {
     grantTab(tabId, url);
     return;
   }

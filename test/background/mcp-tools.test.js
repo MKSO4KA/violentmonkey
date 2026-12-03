@@ -7,7 +7,7 @@ import { requestMcpConnection } from '@/background/utils/mcp';
 import { startDocument } from '@/background/utils/mcp-execution';
 import { recordScripts, startLoad } from '@/background/utils/mcp-observe';
 import { RUN_AT } from '@/common/safe-globals-shared';
-import { __CODE } from '@/common/consts';
+import { __CODE, SCRIPT_FAILED } from '@/common/consts';
 
 jest.mock('@violentmonkey/mcp-client', () => ({
   createClient: jest.fn(),
@@ -59,6 +59,11 @@ beforeEach(() => {
     id,
     url: id === 8 ? 'https://example.com/not-allowed' : 'https://example.com/',
   }));
+  // The background reads a tab's URL from the list, because a host may answer `tabs.get` without it
+  browser.tabs.query = jest.fn(async () => [7, 8, 9].map(id => ({
+    id,
+    url: id === 8 ? 'https://example.com/not-allowed' : 'https://example.com/',
+  })));
   browser.tabs.sendMessage = jest.fn(async (tabId, { data: { id, token: t, args } }) => {
     commands.McpReturn({ id, callId: args.callId, token: t, json: JSON.stringify(args.params) }, sender);
     return true;
@@ -140,7 +145,8 @@ test('authorization gates calls and reads, and revocation clears results', async
 });
 
 test('a tab showing a page the user allowed inherits the grant', async () => {
-  await Promise.resolve(); // let the grant of `beforeEach` remember its URL
+  // The durable URL is remembered in the background, a couple of microtasks after the tick
+  await new Promise(resolve => setTimeout(resolve, 0));
   // Tab 7 was granted and its page is remembered; tab 9 shows that same page, so it is allowed
   // without another tick. Tab 8 shows another page and stays refused.
   expect((await tools.script_results({ tabId: 7 })).entries).toEqual([]);
@@ -149,10 +155,11 @@ test('a tab showing a page the user allowed inherits the grant', async () => {
 });
 
 test('a script whose body threw stops looking like a running one', async () => {
-  // The document was injected and the record was created; then the world reported the throw.
+  // The document was injected and the record was created; then the world reported the throw as a
+  // log entry, which is the channel a document already has.
   startLoad(7, 'https://example.com/');
   recordScripts(7, 0, [{ id: 1, meta: { name: 'temp' }, [RUN_AT]: 'idle', [__CODE]: ['x'], code: '' }]);
-  commands.ScriptError({ id: 1, error: 'boom' }, sender);
+  commands.ScriptLog({ entries: [{ scriptId: 1, text: `${SCRIPT_FAILED}boom` }] }, sender);
   const { scripts } = await tools.tab_scripts({ tabId: 7 });
   expect(scripts.find(s => s.id === 1)).toMatchObject({ status: 'failed', error: 'boom' });
   const { entries } = await tools.script_logs({ tabId: 7 });
