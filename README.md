@@ -67,11 +67,26 @@ See [RELEASE](RELEASE.md) for the release flow.
 ## Meta keys this fork does not support
 
 `@noinactiveframes` is accepted by the metablock parser and then ignored: nothing in this fork reads
-it. Tampermonkey's meaning is "do not run in a frame that is not active", and a document has no way
-to ask whether *its own* frame is visible — `document.visibilityState` reports the top page, and the
-frame element itself lives in the parent, which is another origin more often than not. Ignoring the
-key is therefore the deliberate choice; a script that relies on it runs in every frame that its
-`@match`/`@include` cover, which is what Violentmonkey upstream does as well.
+it. The name promises "do not run in a frame that is not active", and a document cannot answer that
+about itself: `document.visibilityState` reports the top page, `IntersectionObserver` inside a frame
+measures against the frame's own viewport, and the frame element itself lives in the parent, which
+is another origin more often than not. Ignoring the key is therefore the deliberate choice; a script
+that relies on it runs in every frame that its `@match`/`@include` cover, which is what
+Violentmonkey upstream does as well.
+
+Note on provenance: this key is not in Violentmonkey upstream, and no browser documentation for it
+could be verified from the stand (the Tampermonkey documentation page is rendered by script and the
+public search engines returned nothing for the name). It is honoured here as "recognized, not
+implemented" rather than as a documented feature with a known meaning.
+
+What the engine *does* expose is tab-level state — `tab.active`, `tab.hidden`, `tab.frozen`,
+`tab.discarded`, `tabs.onActivated`/`onUpdated`, and in the document `visibilitychange`,
+`freeze`/`resume`, `document.wasDiscarded`, `document.prerendering`. Those describe the tab, not a
+frame, so they cannot answer the key's question. They also cannot be used to *skip* the injection:
+a document is injected once, so a script dropped for a hidden tab would never run even after the tab
+was opened. The workable variant is to *defer* such a script and deliver it when the tab becomes
+active — the content script already accepts a later batch (`InjectionFeedback`), so this needs no
+protocol change — but that is a different promise than the key's name, so it is not done silently.
 
 The one related key that *is* implemented is `@noframes`: its `custom.noframes` flag is passed to
 the content script, so such a script runs in the top document only.
